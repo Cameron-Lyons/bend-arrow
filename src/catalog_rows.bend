@@ -88,40 +88,57 @@ def Row() -> Data:
   List<&2, T.Cell>
 
 # All right-hand sides read from the row as it was before the update.
-def replace(plan: Assignments, row: Row, +original: Row) -> L.Checked(Row):
-  match plan row:
-    case Nil{} remaining: Done{remaining}
-    case None{} <> tail x <> xs:
-      do L.Checked<Row>:
-        rest : Row <- replace(tail, xs, original)
-        return x <> rest
-    case Some{bound} <> tail _ <> xs:
-      do L.Checked<Row>:
-        x : T.Cell <- E.cell(bound, original)
-        rest : Row <- replace(tail, xs, original)
-        return x <> rest
-    case _ Nil{}: L.error(Row, "row is shorter than its schema")
+@unsafe def replace_cell(r: L.Checked(T.Cell), tail: Assignments, xs: Row, original: Row, acc: Row) -> L.Checked(Row):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{x}: replace_go(tail, xs, original, x <> acc)
+
+@unsafe def replace_step(row: Row, slot: Maybe<&2, E.Bound>, tail: Assignments, +original: Row, acc: Row) -> L.Checked(Row):
+  match row:
+    case Nil{}: L.error(Row, "row is shorter than its schema")
+    case x <> xs:
+      match slot:
+        case None{}: replace_go(tail, xs, original, x <> acc)
+        case Some{bound}: replace_cell(E.cell(bound, original), tail, xs, original, acc)
+
+@unsafe def replace_go(plan: Assignments, row: Row, original: Row, acc: Row) -> L.Checked(Row):
+  match plan:
+    case Nil{}: Done{List.reverse.go(&2, T.Cell, acc, row)}
+    case slot <> tail: replace_step(row, slot, tail, original, acc)
+
+def replace(plan: Assignments, row: Row, original: Row) -> L.Checked(Row):
+  replace_go(plan, row, original, Nil{})
 
 type ResultRows is Data:
   ResultRows{rows: T.Rows, changed: Bool}
 
-def select_row(hit: Bool, plan: Maybe<&2, Assignments>, +row: Row, acc: T.Rows) -> L.Checked(T.Rows):
-  match hit plan:
-    case False{} _: Done{row <> acc}
-    case True{} None{}: Done{acc}
-    case True{} Some{values}:
-      do L.Checked<T.Rows>:
-        updated : Row <- replace(values, row, row)
-        return updated <> acc
+@unsafe def edit_next(next: L.Checked(T.Rows), tail: T.Rows, pred: W.Predicate, plan: Maybe<&2, Assignments>, dirty: Bool) -> L.Checked(ResultRows):
+  match next:
+    case Fail{err}: Fail{err}
+    case Done{rows}: edit(tail, pred, plan, rows, dirty)
 
-def edit(rows: T.Rows, +pred: W.Predicate, +plan: Maybe<&2, Assignments>, acc: T.Rows, dirty: Bool) -> L.Checked(ResultRows):
+def prepend_row(r: L.Checked(Row), acc: T.Rows) -> L.Checked(T.Rows):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{updated}: Done{updated <> acc}
+
+def select_row(hit: Bool, plan: Maybe<&2, Assignments>, +row: Row, acc: T.Rows) -> L.Checked(T.Rows):
+  match hit:
+    case False{}: Done{row <> acc}
+    case True{}:
+      match plan:
+        case None{}: Done{acc}
+        case Some{values}: prepend_row(replace_go(values, row, row, Nil{}), acc)
+
+@unsafe def edit_tested(tested: L.Checked(Bool), row: Row, tail: T.Rows, pred: W.Predicate, +plan: Maybe<&2, Assignments>, acc: T.Rows, dirty: Bool) -> L.Checked(ResultRows):
+  match tested:
+    case Fail{err}: Fail{err}
+    case Done{+hit}: edit_next(select_row(hit, plan, row, acc), tail, pred, plan, dirty || hit)
+
+@unsafe def edit(rows: T.Rows, +pred: W.Predicate, plan: Maybe<&2, Assignments>, acc: T.Rows, dirty: Bool) -> L.Checked(ResultRows):
   match rows:
     case Nil{}: Done{ResultRows{List.reverse(&2, Row, acc), dirty}}
-    case +row <> tail:
-      do L.Checked<ResultRows>:
-        +hit : Bool <- W.test(pred, row)
-        next : T.Rows <- select_row(hit, plan, row, acc)
-        edit(tail, pred, plan, next, dirty || hit)
+    case +row <> tail: edit_tested(W.test(pred, row), row, tail, pred, plan, acc, dirty)
 
 def edit_matching(pred: W.Predicate, plan: Maybe<&2, Assignments>, rows: T.Rows) -> L.Checked(ResultRows):
   match pred plan:

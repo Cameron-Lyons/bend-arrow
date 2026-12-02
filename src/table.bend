@@ -26,11 +26,18 @@ def Rows() -> Data:
 type RowBatch is Data:
   RowBatch{rows: Rows, rest: Rows}
 
-def take_rows(rows: Rows, n: U32, acc: Rows) -> RowBatch:
-  match rows n:
-    case rs 0: RowBatch{List.reverse(&2, List<&2, Cell>, acc), rs}
-    case Nil{} _: RowBatch{List.reverse(&2, List<&2, Cell>, acc), Nil{}}
-    case row <> tail count: take_rows(tail, (count - 1 : U32), row <> acc)
+def take_rows_done(rows: Rows, done: Bool, +n: U32, acc: Rows) -> RowBatch:
+  match rows:
+    case Nil{}: RowBatch{List.reverse(&2, List<&2, Cell>, acc), Nil{}}
+    case row <> tail:
+      match done:
+        case True{}: RowBatch{List.reverse(&2, List<&2, Cell>, acc), row <> tail}
+        case False{}:
+          +rem = (n - 1 : U32)
+          take_rows_done(tail, U32.is_zero(rem), rem, row <> acc)
+
+def take_rows(rows: Rows, +n: U32, acc: Rows) -> RowBatch:
+  take_rows_done(rows, U32.is_zero(n), n, acc)
 
 def batch_size() -> U32:
   2048

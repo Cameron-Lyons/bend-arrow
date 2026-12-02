@@ -45,7 +45,9 @@ def write(stream: Stream, path: String) -> IO(F.Outcome(Unit)):
   F.create(path, Writer.encode(table))
 
 def decoded(r: F.Outcome(F.Bytes)) -> F.Outcome(Stream):
-  wrap(Result.bind(&1, &1, U32 & String, F.Bytes, T.Table, r, x => Reader.decode(x)))
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{bs}: wrap(Reader.decode(bs))
 
 def read(path: String) -> IO(F.Outcome(Stream)):
   do IO<F.Outcome(Stream)>:

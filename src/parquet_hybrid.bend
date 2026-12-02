@@ -8,7 +8,25 @@ type Bits is Data:
   Bits{bytes: W.Bytes, current: U32, available: U32}
 
 def mask(n: U32) -> U32:
-  ((1 << U32.to_nat(n)) - 1 : U32)
+  match n:
+    case 32: 4294967295
+    case k: ((1 << U32.to_nat(k)) - 1 : U32)
+
+# Fast path for 1-bit values (definition levels and PLAIN/RLE booleans).
+@unsafe def unpack_one(n: U32, bs: W.Bytes, left: U32, word: U32, acc: W.Bytes) -> W.R(W.Bytes):
+  match n:
+    case 0: Done{acc}
+    case k: unpack_one_step(left, k, bs, word, acc)
+
+@unsafe def unpack_one_step(left: U32, k: U32, bs: W.Bytes, +word: U32, acc: W.Bytes) -> W.R(W.Bytes):
+  match left:
+    case 0: unpack_one_refill(bs, k, acc)
+    case b: unpack_one((k - 1 : U32), bs, (b - 1 : U32), (word >> 1n : U32), (word .&. 1 : U32) <> acc)
+
+@unsafe def unpack_one_refill(bs: W.Bytes, k: U32, acc: W.Bytes) -> W.R(W.Bytes):
+  match bs:
+    case Nil{}: W.fail(W.Bytes, "truncated packed values")
+    case h <> t: unpack_one(k, t, 8, h, acc)
 
 @unsafe def bits(+need: U32, cursor: Bits, acc: U32, shift: U32) -> W.R(Bits & U32):
   bits.ready(U32.is_zero(need), need, cursor, acc, shift)
@@ -34,7 +52,7 @@ def mask(n: U32) -> U32:
     case h <> rest: bits(need, Bits{rest, h, 8}, acc, shift)
     case Nil{}: W.fail(Bits & U32, "truncated packed values")
 
-@unsafe def unpack(n: U32, +width: U32, cursor: Bits, acc: W.Bytes) -> W.R(W.Bytes):
+@unsafe def unpack_general(n: U32, +width: U32, cursor: Bits, acc: W.Bytes) -> W.R(W.Bytes):
   match n:
     case 0: Done{acc}
     case k:
@@ -42,7 +60,17 @@ def mask(n: U32) -> U32:
 
 @unsafe def unpack.next(n: U32, width: U32, acc: W.Bytes, pair: Bits & U32) -> W.R(W.Bytes):
   (cursor, v) = pair
-  unpack(n, width, cursor, v <> acc)
+  unpack_general(n, width, cursor, v <> acc)
+
+def unpack_branch(one: Bool, n: U32, width: U32, cursor: Bits, acc: W.Bytes) -> W.R(W.Bytes):
+  match one:
+    case True{}:
+      Bits{bs, word, avail} = cursor
+      unpack_one(n, bs, avail, word, acc)
+    case False{}: unpack_general(n, width, cursor, acc)
+
+def unpack(n: U32, +width: U32, cursor: Bits, acc: W.Bytes) -> W.R(W.Bytes):
+  unpack_branch(U32.is_eq(width, 1), n, width, cursor, acc)
 
 @unsafe def repeat(n: U32, +v: U32, acc: W.Bytes) -> W.Bytes:
   match n:

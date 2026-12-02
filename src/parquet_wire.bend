@@ -89,7 +89,7 @@ def little(bs: Bytes) -> U32:
 def le32(bs: Bytes()) -> R(Bytes() & U32):
   match bs:
     case a <> b <> c <> d <> rest:
-      Done{(rest, (a + b * 256 + c * 65536 + d * 16777216 : U32))}
+      Done{(rest, (a .|. (b << 8n) .|. (c << 16n) .|. (d << 24n) : U32))}
     case _: fail(Bytes() & U32, "truncated little-endian word")
 
 # Compact protocol integer values wider than a U32 are valid in unknown metadata
@@ -98,37 +98,47 @@ type Number is Data:
   Small{value: U32}
   Wide{}
 
-@unsafe def varint.go(+shift: U32, acc: U32, bs: Bytes()) -> R(Bytes() & Number):
-  match bs:
-    case Nil{}: fail(Bytes() & Number, "truncated varint")
-    case +h <> t:
-      varint.step(shift, acc, h, t, U32.is_ge(h, 128))
-
-@unsafe def varint.step(+shift: U32, acc: U32, +h: U32, tail: Bytes(), more: Bool) -> R(Bytes() & Number):
-  match more:
-    case True{}:
-      do R<Bytes() & Number>:
-        check(U32.is_lt(shift, 63), "overlong varint")
-        varint.go((shift + 7 : U32), U32.or(acc, (U32.and(h, 127) << U32.to_nat(shift) : U32)), tail)
-    case False{}:
-      do R<Bytes() & Number>:
-        check(U32.is_lt(shift, 63) || U32.is_le(h, 1), "varint exceeds 64 bits")
-        return (tail, varint.finish(U32.or(acc, (h << U32.to_nat(shift) : U32)), U32.is_lt(shift, 28) || (U32.is_eq(shift, 28) && U32.is_le(h, 15))))
-
 def varint.finish(word: U32, small: Bool) -> Number:
   match small:
     case True{}: Small{word}
     case False{}: Wide{}
+
+@unsafe def varint.cont(ok: Bool, shift: U32, +mult: U32, acc: U32, h: U32, tail: Bytes()) -> R(Bytes() & Number):
+  match ok:
+    case True{}: varint.go((shift + 7 : U32), (mult << 7n : U32), U32.or(acc, (U32.and(h, 127) * mult : U32)), tail)
+    case False{}: fail(Bytes() & Number, "overlong varint")
+
+def varint.done(ok: Bool, +shift: U32, mult: U32, acc: U32, +h: U32, tail: Bytes()) -> R(Bytes() & Number):
+  match ok:
+    case True{}: Done{(tail, varint.finish(U32.or(acc, (h * mult : U32)), U32.is_lt(shift, 28) || (U32.is_eq(shift, 28) && U32.is_le(h, 15))))}
+    case False{}: fail(Bytes() & Number, "varint exceeds 64 bits")
+
+@unsafe def varint.step(+shift: U32, mult: U32, acc: U32, +h: U32, tail: Bytes(), more: Bool) -> R(Bytes() & Number):
+  match more:
+    case True{}: varint.cont(U32.is_lt(shift, 63), shift, mult, acc, h, tail)
+    case False{}: varint.done(U32.is_lt(shift, 63) || U32.is_le(h, 1), shift, mult, acc, h, tail)
+
+@unsafe def varint.go(shift: U32, mult: U32, acc: U32, bs: Bytes()) -> R(Bytes() & Number):
+  match bs:
+    case Nil{}: fail(Bytes() & Number, "truncated varint")
+    case +h <> t: varint.step(shift, mult, acc, h, t, U32.is_ge(h, 128))
 
 def small_int(n: Number) -> R(U32):
   match n:
     case Small{v}: Done{v}
     case Wide{}: fail(U32, "integer exceeds the reader's 32-bit range")
 
+def uint_result(r: R(Bytes() & Number)) -> R(Bytes() & U32):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (rest, n) = pair
+      match n:
+        case Small{v}: Done{(rest, v)}
+        case Wide{}: fail(Bytes() & U32, "integer exceeds the reader's 32-bit range")
+
 def uint() -> P(U32):
-  do P<U32>:
-    n : Number <- varint.go(0, 0)
-    lift(U32, small_int(n))
+  bs => uint_result(varint.go(0, 1, 0, bs))
 
 type Value is Data:
   Int{n: Number}
@@ -151,12 +161,21 @@ def size_nibble(n: U32) -> P(U32):
     case 15: uint()
     case x: P.pure(U32, x)
 
+def field_id_num(rest: Bytes(), n: Number) -> R(Bytes() & U32):
+  match n:
+    case Small{v}: Done{(rest, v)}
+    case Wide{}: fail(Bytes() & U32, "integer exceeds the reader's 32-bit range")
+
+def field_id_result(r: R(Bytes() & Number)) -> R(Bytes() & U32):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (rest, n) = pair
+      field_id_num(rest, zig(n))
+
 def field_id(previous: U32, delta: U32) -> P(U32):
   match delta:
-    case 0:
-      do P<U32>:
-        n : Number <- varint.go(0, 0)
-        lift(U32, small_int(zig(n)))
+    case 0: bs => field_id_result(varint.go(0, 1, 0, bs))
     case k: P.pure(U32, (previous + k : U32))
 
 @unsafe def fields(depth: U32, previous: U32, acc: List<&2, Field>) -> P(Value):
@@ -182,11 +201,19 @@ def field_id(previous: U32, delta: U32) -> P(U32):
         sequence(depth, kind, (positive - 1 : U32), v <> acc)
 
 # Booleans in a struct are encoded in its field header; collections carry a byte.
+def flag_byte(b: U32, rest: Bytes()) -> R(Bytes() & Value):
+  match b:
+    case 1: Done{(rest, Flag{True{}})}
+    case 2: Done{(rest, Flag{False{}})}
+    case _: fail(Bytes() & Value, "invalid compact boolean")
+
+def flag_at(bs: Bytes()) -> R(Bytes() & Value):
+  match bs:
+    case Nil{}: fail(Bytes() & Value, "unexpected end of input")
+    case b <> rest: flag_byte(b, rest)
+
 def flag() -> P(Value):
-  do P<Value>:
-    +b : U32 <- byte
-    lift(Unit, check(U32.is_eq(b, 1) || U32.is_eq(b, 2), "invalid compact boolean"))
-    return Flag{U32.is_eq(b, 1)}
+  flag_at
 
 @unsafe def item(depth: U32, kind: U32) -> P(Value):
   match kind:
@@ -231,10 +258,15 @@ def flag() -> P(Value):
     n : U32 <- size_nibble((h >> 4n : U32))
     sequence(depth, U32.and(h, 15), n, Nil{})
 
+def integer_result(r: R(Bytes() & Number)) -> R(Bytes() & Value):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (rest, n) = pair
+      Done{(rest, Int{zig(n)})}
+
 def integer() -> P(Value):
-  do P<Value>:
-    n : Number <- varint.go(0, 0)
-    return Int{zig(n)}
+  bs => integer_result(varint.go(0, 1, 0, bs))
 
 @unsafe def lookup(fs: List<&2, Field>, +id: U32) -> Maybe<&2, Value>:
   match fs:
@@ -296,12 +328,12 @@ def no_field(fs: List<&2, Field>, id: U32) -> Bool:
 type Step<-A: Data> is Data:
   Step{rest: Bytes(), value: A}
 
-def box(-A: Data, pair: Bytes() & A) -> R(Step<A>):
-  (bs, x) = pair
-  Done{Step{bs, x}}
-
 def step(-A: Data, r: R(Bytes() & A)) -> R(Step<A>):
-  R.bind(Bytes() & A, Step<A>, r, box(A))
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (bs, x) = pair
+      Done{Step{bs, x}}
 
 def rest(-A: Data, x: Step<A>) -> Bytes():
   Step{b, _} = x

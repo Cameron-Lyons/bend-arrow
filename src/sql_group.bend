@@ -9,53 +9,47 @@ def Row() -> Data:
   List<&2, T.Cell>
 
 def Rows() -> Data:
-  List<&2, Row>
-
-def values(outputs: List<&2, E.Output>, +first: Row, +rows: Rows) -> L.Checked(Row):
-  match outputs:
-    case Nil{}: Done{Nil{}}
-    case E.Out{E.At{index}, _} <> rest:
-      do L.Checked<Row>:
-        c : T.Cell <- E.at(first, index)
-        cells : Row <- values(rest, first, rows)
-        return c <> cells
-    case E.Out{E.Fixed{c}, _} <> rest:
-      do L.Checked<Row>:
-        cells : Row <- values(rest, first, rows)
-        return c <> cells
-    case E.Out{agg, _} <> rest:
-      do L.Checked<Row>:
-        c : T.Cell <- E.aggregate(agg, rows)
-        cells : Row <- values(rest, first, rows)
-        return c <> cells
+  T.Rows
 
 type GroupState is Data:
-  GroupState{key: O.Values, first: Row, current: Rows, complete: Rows}
+  GroupState{key: O.Values, accs: List<&2, E.AggAcc>, complete: Rows}
 
-def add(equal: Bool, key: O.Values, +row: Row, first: Row, current: Rows, complete: Rows, outputs: List<&2, E.Output>) -> L.Checked(GroupState):
+def start_group(key: O.Values, +row: Row, outputs: List<&2, E.Output>, complete: Rows) -> L.Checked(GroupState):
+  do L.Checked<GroupState>:
+    init : List<&2, E.AggAcc> <- E.init_aggs(outputs, Some{row})
+    stepped : List<&2, E.AggAcc> <- E.step_aggs(init, row)
+    return GroupState{key, stepped, complete}
+
+def add(equal: Bool, key: O.Values, row: Row, accs: List<&2, E.AggAcc>, complete: Rows, outputs: List<&2, E.Output>) -> L.Checked(GroupState):
   match equal:
-    case True{}: Done{GroupState{key, first, row <> current, complete}}
+    case True{}:
+      do L.Checked<GroupState>:
+        next : List<&2, E.AggAcc> <- E.step_aggs(accs, row)
+        return GroupState{key, next, complete}
     case False{}:
       do L.Checked<GroupState>:
-        result : Row <- values(outputs, first, current)
-        return GroupState{key, row, [row], result <> complete}
+        result : Row <- E.finish_aggs(accs)
+        start_group(key, row, outputs, result <> complete)
 
-# Emit a group as soon as the next distinct key is encountered.
+# Update group accumulators incrementally and emit each group on key change.
 def summarize(sorted: List<&2, O.SortRow>, +outputs: List<&2, E.Output>, state: GroupState) -> L.Checked(Rows):
   match sorted state:
-    case Nil{} GroupState{_, first, current, acc}:
+    case Nil{} GroupState{_, accs, acc}:
       do L.Checked<Rows>:
-        row : Row <- values(outputs, first, current)
+        row : Row <- E.finish_aggs(accs)
         return List.reverse(&2, Row, row <> acc)
-    case O.SortRow{+next, row} <> rest GroupState{key, first, current, acc}:
+    case O.SortRow{+next, row} <> rest GroupState{key, accs, acc}:
       do L.Checked<Rows>:
-        step : GroupState <- add(Cmp.is_eq(O.key_order(key, next, EQ{})), next, row, first, current, acc, outputs)
+        step : GroupState <- add(Cmp.is_eq(O.key_order(key, next, EQ{})), next, row, accs, acc, outputs)
         summarize(rest, outputs, step)
 
-def grouped(sorted: List<&2, O.SortRow>, outputs: List<&2, E.Output>) -> L.Checked(Rows):
+def grouped(sorted: List<&2, O.SortRow>, +outputs: List<&2, E.Output>) -> L.Checked(Rows):
   match sorted:
     case Nil{}: Done{Nil{}}
-    case O.SortRow{key, +row} <> rest: summarize(rest, outputs, GroupState{key, row, [row], Nil{}})
+    case O.SortRow{key, row} <> rest:
+      do L.Checked<Rows>:
+        init : GroupState <- start_group(key, row, outputs, Nil{})
+        summarize(rest, outputs, init)
 
 def includes(keys: List<&2, O.SortKey>, +index: Nat) -> Bool:
   match keys:

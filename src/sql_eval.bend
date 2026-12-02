@@ -144,9 +144,6 @@ def project_from(plan: List<&2, Projection>, +row: List<&2, T.Cell>, tail: List<
         return c <> r
     case ProjectAggregate{} <> _: L.error(List<&2, T.Cell>, "mixing aggregates and other projections requires GROUP BY")
 
-def project(outputs: List<&2, Output>, +row: List<&2, T.Cell>) -> L.Checked(List<&2, T.Cell>):
-  project_from(projection(outputs, 0n), row, row)
-
 def project_planned(rows: T.Rows, +plan: List<&2, Projection>, acc: T.Rows) -> L.Checked(T.Rows):
   match rows:
     case Nil{}: Done{List.reverse(&2, List<&2, T.Cell>, acc)}
@@ -203,53 +200,98 @@ def finish(sum: SumState) -> L.Checked(T.Cell):
       +sign = U32.sub(0, U32.shrn(c, 31n))
       P.expect(T.Cell, U32.is_eq(a, sign) && U32.is_eq(b, sign), T.Signed{c, d}, "SUM exceeds BIGINT")
 
-def sum(rows: List<&2, List<&2, T.Cell>>, +index: Nat, acc: SumState) -> L.Checked(T.Cell):
-  match rows:
-    case Nil{}: finish(acc)
-    case row <> rest:
-      do L.Checked<T.Cell>:
-        value : T.Cell <- at(row, index)
-        next : SumState <- add(acc, value)
-        sum(rest, index, next)
-
 def present(value: T.Cell) -> U32:
   match value:
     case T.Null{}: 0
     case _: 1
 
-def counted(index: Maybe<&2, Nat>, row: List<&2, T.Cell>) -> L.Checked(U32):
-  match index:
-    case None{}: Done{1}
-    case Some{i}:
-      do L.Checked<U32>:
-        value : T.Cell <- at(row, i)
-        return present(value)
+# Single-pass incremental accumulators shared by ungrouped and grouped queries.
+type AggAcc is Data:
+  AccFixed{value: T.Cell}
+  AccCountRows{hi: U32, lo: U32}
+  AccCountAt{index: Nat, hi: U32, lo: U32}
+  AccSumAt{index: Nat, state: SumState}
 
-def count(rows: T.Rows, +index: Maybe<&2, Nat>, hi: U32, +lo: U32) -> L.Checked(T.Cell):
-  match rows:
-    case Nil{}: Done{T.Signed{hi, lo}}
-    case row <> rest:
-      do L.Checked<T.Cell>:
-        n : U32 <- counted(index, row)
-        +next : U32 = U32.add(lo, n)
-        count(rest, index, U32.add(hi, Bool.to_u32(U32.is_lt(next, lo))), next)
+def init_agg_one(src: Bound, first: Maybe<&2, List<&2, T.Cell>>) -> L.Checked(AggAcc):
+  match src first:
+    case Fixed{value} _: Done{AccFixed{value}}
+    case CountRows{} _: Done{AccCountRows{0, 0}}
+    case CountAt{i} _: Done{AccCountAt{i, 0, 0}}
+    case SumAt{i} _: Done{AccSumAt{i, EmptySum{}}}
+    case At{i} Some{row}:
+      do L.Checked<AggAcc>:
+        c : T.Cell <- at(row, i)
+        return AccFixed{c}
+    case At{_} None{}: L.error(AggAcc, "mixing aggregates and other projections requires GROUP BY")
 
-def aggregate(src: Bound, rows: List<&2, List<&2, T.Cell>>) -> L.Checked(T.Cell):
-  match src:
-    case SumAt{i}: sum(rows, i, EmptySum{})
-    case CountRows{}: count(rows, None{}, 0, 0)
-    case CountAt{i}: count(rows, Some{i}, 0, 0)
-    case Fixed{value}: Done{value}
-    case _: L.error(T.Cell, "mixing aggregates and other projections requires GROUP BY")
-
-def aggregates(outputs: List<&2, Output>, +rows: List<&2, List<&2, T.Cell>>) -> L.Checked(List<&2, T.Cell>):
+def init_aggs(outputs: List<&2, Output>, +first: Maybe<&2, List<&2, T.Cell>>) -> L.Checked(List<&2, AggAcc>):
   match outputs:
     case Nil{}: Done{Nil{}}
     case Out{src, _} <> rest:
+      do L.Checked<List<&2, AggAcc>>:
+        a : AggAcc <- init_agg_one(src, first)
+        more : List<&2, AggAcc> <- init_aggs(rest, first)
+        return a <> more
+
+def step_count_at(index: Nat, hi: U32, +lo: U32, value: T.Cell) -> AggAcc:
+  +next = U32.add(lo, present(value))
+  AccCountAt{index, U32.add(hi, Bool.to_u32(U32.is_lt(next, lo))), next}
+
+def step_count_rows(hi: U32, +lo: U32) -> AggAcc:
+  +next = U32.add(lo, 1)
+  AccCountRows{U32.add(hi, Bool.to_u32(U32.is_lt(next, lo))), next}
+
+def step_agg_one(acc: AggAcc, row: List<&2, T.Cell>) -> L.Checked(AggAcc):
+  match acc:
+    case AccFixed{v}: Done{AccFixed{v}}
+    case AccCountRows{hi, lo}: Done{step_count_rows(hi, lo)}
+    case AccCountAt{+i, hi, lo}:
+      do L.Checked<AggAcc>:
+        value : T.Cell <- at(row, i)
+        return step_count_at(i, hi, lo, value)
+    case AccSumAt{+i, state}:
+      do L.Checked<AggAcc>:
+        value : T.Cell <- at(row, i)
+        next : SumState <- add(state, value)
+        return AccSumAt{i, next}
+
+def step_aggs(accs: List<&2, AggAcc>, +row: List<&2, T.Cell>) -> L.Checked(List<&2, AggAcc>):
+  match accs:
+    case Nil{}: Done{Nil{}}
+    case a <> rest:
+      do L.Checked<List<&2, AggAcc>>:
+        next : AggAcc <- step_agg_one(a, row)
+        more : List<&2, AggAcc> <- step_aggs(rest, row)
+        return next <> more
+
+def finish_agg_one(acc: AggAcc) -> L.Checked(T.Cell):
+  match acc:
+    case AccFixed{v}: Done{v}
+    case AccCountRows{hi, lo}: Done{T.Signed{hi, lo}}
+    case AccCountAt{_, hi, lo}: Done{T.Signed{hi, lo}}
+    case AccSumAt{_, state}: finish(state)
+
+def finish_aggs(accs: List<&2, AggAcc>) -> L.Checked(List<&2, T.Cell>):
+  match accs:
+    case Nil{}: Done{Nil{}}
+    case a <> rest:
       do L.Checked<List<&2, T.Cell>>:
-        c : T.Cell <- aggregate(src, rows)
-        r : List<&2, T.Cell> <- aggregates(rest, rows)
-        return c <> r
+        c : T.Cell <- finish_agg_one(a)
+        more : List<&2, T.Cell> <- finish_aggs(rest)
+        return c <> more
+
+def fold_aggs(rows: T.Rows, accs: List<&2, AggAcc>) -> L.Checked(List<&2, T.Cell>):
+  match rows:
+    case Nil{}: finish_aggs(accs)
+    case row <> rest:
+      do L.Checked<List<&2, T.Cell>>:
+        next : List<&2, AggAcc> <- step_aggs(accs, row)
+        fold_aggs(rest, next)
+
+def aggregates(outputs: List<&2, Output>, rows: T.Rows) -> L.Checked(List<&2, T.Cell>):
+  do L.Checked<List<&2, T.Cell>>:
+    initial : List<&2, AggAcc> <- init_aggs(outputs, None{})
+    fold_aggs(rows, initial)
 
 def has_aggregate(outputs: List<&2, Output>) -> Bool:
   match outputs:

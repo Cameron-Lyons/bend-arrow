@@ -5,16 +5,15 @@ import ./table.bend as T
 def Digits() -> Data:
   List<&2, U32>
 
-def digits_step(ok: Bool, next: Unit -> L.Checked(Digits)) -> L.Checked(Digits):
+@unsafe def digits_step(ok: Bool, code: U32, tail: String, acc: Digits) -> L.Checked(Digits):
   match ok:
-    case True{}: next(Unit{})
+    case True{}: digits(tail, U32.sub(code, 48) <> acc)
     case False{}: L.error(Digits, "invalid decimal digits")
 
-def digits(s: String, acc: Digits) -> L.Checked(Digits):
+@unsafe def digits(s: String, acc: Digits) -> L.Checked(Digits):
   match s:
     case SNil{}: Done{List.reverse(&2, U32, acc)}
-    case SCon{Chr{+code}, tail}:
-      digits_step(Char.is_digit(Chr{code}), _ => digits(tail, U32.sub(code, 48) <> acc))
+    case SCon{Chr{+code}, tail}: digits_step(Char.is_digit(Chr{code}), code, tail, acc)
 
 def trim(xs: Digits) -> Digits:
   match xs:
@@ -32,15 +31,19 @@ def half(xs: Digits, carry: U32, acc: Digits) -> Division:
       +value = U32.add(U32.mul(carry, 10), d)
       half(rest, U32.and(value, 1), U32.shr(value) <> acc)
 
-def more_integer(part: Division, acc: Digits, next: Digits -> Digits -> L.Checked(Digits)) -> L.Checked(Digits):
+@unsafe def integer_bits_step(k: U32, part: Division, acc: Digits) -> L.Checked(Digits):
   Division{rest, bit} = part
-  next(rest, bit <> acc)
+  integer_bits(k, rest, bit <> acc)
 
-def integer_bits(fuel: Nat, xs: Digits, acc: Digits) -> L.Checked(Digits):
-  match fuel xs:
-    case _ Nil{}: Done{acc}
-    case 0n _: L.error(Digits, "DOUBLE literal is out of range")
-    case 1n+k ds: more_integer(half(ds, 0, Nil{}), acc, (rest => (out => integer_bits(k, rest, out))))
+@unsafe def integer_bits_more(fuel: U32, ds: Digits, acc: Digits) -> L.Checked(Digits):
+  match fuel:
+    case 0: L.error(Digits, "DOUBLE literal is out of range")
+    case k: integer_bits_step((k - 1 : U32), half(ds, 0, Nil{}), acc)
+
+@unsafe def integer_bits(fuel: U32, xs: Digits, acc: Digits) -> L.Checked(Digits):
+  match xs:
+    case Nil{}: Done{acc}
+    case ds: integer_bits_more(fuel, ds, acc)
 
 # Double fractional decimal digits, least significant first. The carry is
 # the next binary digit. Keeping the remainder lets us round ties to even.
@@ -83,39 +86,48 @@ def pack(+hi: U32, +lo: U32, sign: U32, guard: NextBit) -> L.Checked(T.Cell):
   finite = U32.is_lt(high, 2146435072)
   finite_double(finite, U32.or(high, sign), low)
 
-def advance(step: NextBit, hi: U32, lo: U32, next: BitSource -> U32 -> U32 -> L.Checked(T.Cell)) -> L.Checked(T.Cell):
+@unsafe def mantissa_step(k: U32, step: NextBit, hi: U32, lo: U32, exp: U32, sign: U32) -> L.Checked(T.Cell):
   NextBit{bit, source} = step
-  next(source, hi, U32.or(lo, bit))
+  mantissa(k, source, hi, U32.or(lo, bit), exp, sign)
 
-def mantissa(n: Nat, source: BitSource, hi: U32, +lo: U32, exp: U32, sign: U32) -> L.Checked(T.Cell):
+@unsafe def mantissa(n: U32, source: BitSource, hi: U32, +lo: U32, exp: U32, sign: U32) -> L.Checked(T.Cell):
   match n:
-    case 0n: pack(U32.or(hi, U32.shln(exp, 20n)), lo, sign, next_bit(source))
-    case 1n+k:
-      advance(next_bit(source), U32.or(U32.shl(hi), U32.shrn(lo, 31n)), U32.shl(lo), (s => h => l => mantissa(k, s, h, l, exp, sign)))
+    case 0: pack(U32.or(hi, U32.shln(exp, 20n)), lo, sign, next_bit(source))
+    case k:
+      mantissa_step((k - 1 : U32), next_bit(source), U32.or(U32.shl(hi), U32.shrn(lo, 31n)), U32.shl(lo), exp, sign)
 
-def normalized(step: NextBit, exp: U32, sign: U32, more: BitSource -> L.Checked(T.Cell)) -> L.Checked(T.Cell):
+@unsafe def leading_step(k: U32, step: NextBit, +exp: U32, sign: U32) -> L.Checked(T.Cell):
   match step:
-    case NextBit{0, source}: more(source)
-    case NextBit{_, source}: mantissa(52n, source, 0, 0, exp, sign)
+    case NextBit{0, source}: leading(k, source, U32.sub(exp, 1), sign)
+    case NextBit{_, source}: mantissa(52, source, 0, 0, exp, sign)
 
-def leading(fuel: Nat, source: BitSource, +exp: U32, +sign: U32) -> L.Checked(T.Cell):
+@unsafe def leading(fuel: U32, source: BitSource, exp: U32, sign: U32) -> L.Checked(T.Cell):
   match fuel:
-    case 0n: mantissa(52n, source, 0, 0, 0, sign)
-    case 1n+k: normalized(next_bit(source), exp, sign, s => leading(k, s, U32.sub(exp, 1), sign))
+    case 0: mantissa(52, source, 0, 0, 0, sign)
+    case k: leading_step((k - 1 : U32), next_bit(source), exp, sign)
+
+def count_digits(xs: Digits, acc: U32) -> U32:
+  match xs:
+    case Nil{}: acc
+    case _ <> t: count_digits(t, U32.inc(acc))
+
+def start_zero(fraction: Digits, sign: U32) -> L.Checked(T.Cell):
+  match fraction:
+    case Nil{}: Done{T.Double{sign, 0}}
+    case f: leading(1022, Source{Nil{}, f}, 1022, sign)
 
 def start(whole: Digits, fraction: Digits, sign: U32) -> L.Checked(T.Cell):
-  match whole fraction:
-    case Nil{} Nil{}: Done{T.Double{sign, 0}}
-    case Nil{} f: leading(1022n, Source{Nil{}, f}, 1022, sign)
-    case Con{_, +t} f:
-      exp = U32.add(1023, U32.from_nat(List.length(&2, U32, t)))
-      mantissa(52n, Source{t, f}, 0, 0, exp, sign)
+  match whole:
+    case Nil{}: start_zero(fraction, sign)
+    case Con{_, +t}:
+      exp = U32.add(1023, count_digits(t, 0))
+      mantissa(52, Source{t, fraction}, 0, 0, exp, sign)
 
 def double(whole: String, fraction: String, negative: Bool) -> L.Checked(T.Cell):
   do L.Checked<T.Cell>:
     w : Digits <- digits(whole, Nil{})
     f : Digits <- digits(fraction, Nil{})
-    bits : Digits <- integer_bits(1024n, trim(w), Nil{})
+    bits : Digits <- integer_bits(1024, trim(w), Nil{})
     start(bits, trim(List.reverse(&2, U32, f)), Bool.pick(U32, negative, 2147483648, 0))
 
 def finite_float(finite: Bool, f: F32) -> L.Checked(T.Cell):
@@ -128,9 +140,15 @@ def float_value(value: Maybe<&2, F32>) -> L.Checked(T.Cell):
     case None{}: L.error(T.Cell, "invalid FLOAT literal")
     case Some{+f}: finite_float(U32.is_ne(U32.and(F32.bits(f), 2139095040), 2139095040), f)
 
-def parse(whole: String, fraction: String, +negative: Bool, kind: String) -> L.Checked(T.Cell):
-  match kind:
-    case "DOUBLE": double(whole, fraction, negative)
-    case "FLOAT":
-      float_value(F32.read(Bool.pick(String, negative, "-", "") ++ whole ++ "." ++ fraction))
-    case _: L.error(T.Cell, "decimal literal requires FLOAT or DOUBLE")
+def parse_float(is_float: Bool, whole: String, fraction: String, negative: Bool) -> L.Checked(T.Cell):
+  match is_float:
+    case True{}: float_value(F32.read(Bool.pick(String, negative, "-", "") ++ whole ++ "." ++ fraction))
+    case False{}: L.error(T.Cell, "decimal literal requires FLOAT or DOUBLE")
+
+def parse_kind(is_double: Bool, whole: String, fraction: String, negative: Bool, kind: String) -> L.Checked(T.Cell):
+  match is_double:
+    case True{}: double(whole, fraction, negative)
+    case False{}: parse_float(String.eq(kind, "FLOAT"), whole, fraction, negative)
+
+def parse(whole: String, fraction: String, negative: Bool, +kind: String) -> L.Checked(T.Cell):
+  parse_kind(String.eq(kind, "DOUBLE"), whole, fraction, negative, kind)

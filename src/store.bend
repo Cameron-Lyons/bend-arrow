@@ -44,9 +44,6 @@ type Id is Data:
 type Scan is Data:
   Scan{revision: U32, payload: F.Bytes, accepted: Bool, recognized: Bool}
 
-def word(a: U32, b: U32, c: U32, d: U32) -> U32:
-  (a + b * 256 + c * 65536 + d * 16777216 : U32)
-
 # Length and FNV-1a cover the base revision, nonce and payload together. A
 # mixed or truncated frame is discarded before it can change the snapshot.
 type Digest is Data:
@@ -66,8 +63,8 @@ def apply_record(body: F.Bytes, old: Scan, wanted: Id) -> Scan:
     case a <> b <> c <> d <> e <> f <> g <> h <> i <> j <> k <> l <> payload:
       Scan{+rev, prior, +seen, _} = old
       Id{high, low} = wanted
-      mine = U32.is_eq(word(e,f,g,h), high) && U32.is_eq(word(i,j,k,l), low)
-      fresh = U32.is_eq(rev, word(a,b,c,d))
+      mine = U32.is_eq(L.le32_word(e, f, g, h), high) && U32.is_eq(L.le32_word(i, j, k, l), low)
+      fresh = U32.is_eq(rev, L.le32_word(a, b, c, d))
       Bool.pick(Scan, fresh, Scan{U32.inc(rev), payload, seen || mine, True{}}, Scan{rev, prior, seen, True{}})
     case _: old
 
@@ -75,11 +72,16 @@ def identified(s: Scan) -> Scan:
   Scan{rev, payload, mine, _} = s
   Scan{rev, payload, mine, True{}}
 
-def accept(bytes: F.Bytes, +old: Scan, wanted: Id) -> Scan:
+def accept_v2(ok: Bool, body: F.Bytes, old: Scan, wanted: Id) -> Scan:
+  match ok:
+    case True{}: apply_record(body, old, wanted)
+    case False{}: identified(old)
+
+def accept(bytes: F.Bytes, old: Scan, wanted: Id) -> Scan:
   match bytes:
     case 66 <> 68 <> 66 <> 50 <> a <> b <> c <> d <> e <> f <> g <> h <> +body:
-      ok = matches(digest(body, 0, 2166136261), word(a,b,c,d), word(e,f,g,h))
-      Bool.pick(Scan, ok, apply_record(body, old, wanted), identified(old))
+      ok = matches(digest(body, 0, 2166136261), L.le32_word(a, b, c, d), L.le32_word(e, f, g, h))
+      accept_v2(ok, body, old, wanted)
     # Read complete records from the original framing.
     case 66 <> 68 <> 66 <> 49 <> body: apply_record(body, identified(old), wanted)
     case 66 <> 68 <> 66 <> 50 <> _: identified(old)
@@ -130,22 +132,33 @@ def scan(bytes: F.Bytes, cursor: Cursor, wanted: Id) -> F.Outcome(Cursor):
   Cursor{frame, prior} = cursor
   scan_bytes(bytes, frame, prior, wanted)
 
-def escape(bytes: F.Bytes) -> F.Bytes:
+def escape_rev(bytes: F.Bytes, acc: F.Bytes) -> F.Bytes:
   match bytes:
-    case Nil{}: [254]
-    case 253 <> tail: 253 <> 0 <> escape(tail)
-    case 254 <> tail: 253 <> 1 <> escape(tail)
-    case 255 <> tail: 253 <> 2 <> escape(tail)
-    case byte <> tail: byte <> escape(tail)
+    case Nil{}: acc
+    case 253 <> tail: escape_rev(tail, 0 <> 253 <> acc)
+    case 254 <> tail: escape_rev(tail, 1 <> 253 <> acc)
+    case 255 <> tail: escape_rev(tail, 2 <> 253 <> acc)
+    case byte <> tail: escape_rev(tail, byte <> acc)
 
-def frame(body: F.Bytes, d: Digest) -> F.Bytes:
-  Digest{n, h} = d
-  255 <> escape(List.concat(&2, U32, [[66,68,66,50], L.u32(n), L.u32(h), body]))
+def escape_and_digest(bytes: F.Bytes, length: U32, hash: U32, acc: F.Bytes) -> Digest & F.Bytes:
+  match bytes:
+    case Nil{}: (Digest{length, hash}, acc)
+    case 253 <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, 253) * 16777619 : U32), 0 <> 253 <> acc)
+    case 254 <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, 254) * 16777619 : U32), 1 <> 253 <> acc)
+    case 255 <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, 255) * 16777619 : U32), 2 <> 253 <> acc)
+    case +byte <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, byte) * 16777619 : U32), byte <> acc)
+
+def finish_record(result: Digest & F.Bytes) -> F.Bytes:
+  (Digest{n, h}, escaped_rev) = result
+  prefix_rev = escape_rev(L.u32(h), escape_rev(L.u32(n), 50 <> 66 <> 68 <> 66 <> 255 <> Nil{}))
+  prefix = List.reverse(&2, U32, prefix_rev)
+  body_escaped = List.reverse(&2, U32, 254 <> escaped_rev)
+  List.append(&2, U32, prefix, body_escaped)
 
 def record(base: U32, nonce: Id, payload: F.Bytes) -> F.Bytes:
   Id{hi, lo} = nonce
-  +body = List.concat(&2, U32, [L.u32(base), L.u32(hi), L.u32(lo), payload])
-  frame(body, digest(body, 0, 2166136261))
+  header_and_body = List.concat(&2, U32, [L.u32(base), L.u32(hi), L.u32(lo), payload])
+  finish_record(escape_and_digest(header_and_body, 0, 2166136261, Nil{}))
 
 def partial_header(prefix: F.Bytes) -> Bool:
   match prefix:
@@ -283,13 +296,17 @@ def commit(path: String, base: U32, entries: Entries) -> IO(Commit):
     b : F.Outcome(U32) <- IO.random_u32()
     append_prepared(serialize(entries), random_id(a, b), path, base)
 
+def resume_retry(retry: Bool, id: Id, path: String, base: U32, entries: Entries) -> IO(Commit):
+  match retry:
+    case True{}: append_prepared(serialize(entries), Done{id}, path, base)
+    case False{}: IO.pure(Commit, Conflict{})
+
 def resume_after(r: F.Outcome(Scan), id: Id, path: String, +base: U32, entries: Entries) -> IO(Commit):
   match r:
     case Fail{(_, message)}: IO.pure(Commit, Uncertain{id, message})
     case Done{Scan{_, _, True{}, _}}: IO.pure(Commit, Saved{})
     case Done{Scan{rev, _, False{}, _}}:
-      retry = U32.is_eq(rev, base)
-      Bool.pick(IO(Commit), retry, append_prepared(serialize(entries), Done{id}, path, base), IO.pure(Commit, Conflict{}))
+      resume_retry(U32.is_eq(rev, base), id, path, base, entries)
 
 def resume(+id: Id, +path: String, +base: U32, entries: Entries) -> IO(Commit):
   do IO<Commit>:

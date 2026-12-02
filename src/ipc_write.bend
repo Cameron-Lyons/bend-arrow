@@ -15,8 +15,16 @@ def R.pure(-A: Type, value: A) -> R(A):
 def R.bind(-A: Type, -B: Type, r: R(A), f: A -> R(B)) -> R(B):
   Result.bind(&1, &1, U32 & String, A, B, r, f)
 
+def push_rev(xs: Bytes, acc: Bytes) -> Bytes:
+  List.reverse.go(&2, U32, xs, acc)
+
+def chunks_go(xs: List<&2, Bytes>, acc: Bytes) -> Bytes:
+  match xs:
+    case Nil{}: List.reverse(&2, U32, acc)
+    case b <> rest: chunks_go(rest, push_rev(b, acc))
+
 def chunks(xs: List<&2, Bytes>) -> Bytes:
-  List.concat(&2, U32, xs)
+  chunks_go(xs, Nil{})
 
 def physical(m: Maybe<&2, L.Physical>, name: String) -> R(L.Physical):
   match m:
@@ -67,11 +75,11 @@ def fields(cols: List<&2, T.Column>) -> R(List<&2, Bytes>):
         rest : List<&2, Bytes> <- fields(tail)
         return field(bytes, p) <> rest
 
-def field_refs(blobs: List<&2, Bytes>, +offset: U32) -> Bytes:
+def field_refs_go(blobs: List<&2, Bytes>, +offset: U32, acc: Bytes) -> Bytes:
   match blobs:
-    case Nil{}: Nil{}
+    case Nil{}: List.reverse(&2, U32, acc)
     case blob <> tail:
-      L.join(L.u32((offset + 12 : U32)), field_refs(tail, ((offset - 4 : U32) + L.length(U32, blob) : U32)))
+      field_refs_go(tail, ((offset - 4 : U32) + L.length(U32, blob) : U32), L.push_u32((offset + 12 : U32), acc))
 
 def frame(+meta: Bytes, body: Bytes) -> Bytes:
   +m = L.padded(meta, 8)
@@ -80,36 +88,24 @@ def frame(+meta: Bytes, body: Bytes) -> Bytes:
 def schema(+blobs: List<&2, Bytes>) -> Bytes:
   +n = L.length(Bytes, blobs)
   frame(chunks([message(1, 24, 0), [8,0,8,0,0,0,4,0], L.u32(8), L.u32(4),
-    L.u32(n), field_refs(blobs, (4 * n : U32)), chunks(blobs)]), Nil{})
+    L.u32(n), field_refs_go(blobs, (4 * n : U32), Nil{}), chunks(blobs)]), Nil{})
 
-def map_data(~A: Data, ~B: Data, ~f: A -> B, xs: List<&2, A>) -> List<&2, B>:
+def bools_go(xs: List<&2, T.Cell>, +mask: U32, +word: U32, acc: Bytes) -> R(Bytes):
   match xs:
-    case Nil{}: Nil{}
-    case h <> t: f(h) <> map_data(~A, ~B, ~f, t)
-
-def is_valid(c: T.Cell) -> Bool:
-  match c:
-    case T.Null{}: False{}
-    case _: True{}
-
-def null_count(xs: List<&2, Bool>) -> U32:
-  match xs:
-    case Nil{}: 0
-    case False{} <> t: (1 + null_count(t) : U32)
-    case True{} <> t: null_count(t)
-
-def bools(xs: List<&2, T.Cell>) -> R(List<&2, Bool>):
-  match xs:
-    case Nil{}: Done{Nil{}}
+    case Nil{}: Done{L.bits_done(U32.is_eq(mask, 1), word, acc)}
     case T.Null{} <> t:
-      do R<List<&2, Bool>>:
-        rest : List<&2, Bool> <- bools(t)
-        return False{} <> rest
+      +full = U32.is_eq(mask, 128)
+      bools_go(t, Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, word), L.push_if(full, word, acc))
     case T.Boolean{b} <> t:
-      do R<List<&2, Bool>>:
-        rest : List<&2, Bool> <- bools(t)
-        return b <> rest
-    case _: Fail{(22, "expected a boolean cell")}
+      +full = U32.is_eq(mask, 128)
+      +next_word = L.bit_or(b, word, mask)
+      bools_go(t, Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, next_word), L.push_if(full, next_word, acc))
+    case _ <> _: Fail{(22, "expected a boolean cell")}
+
+def valid_bytes_result(ok: Bool, b: Bytes) -> R(Bytes):
+  match ok:
+    case True{}: Done{b}
+    case False{}: Fail{(22, "invalid binary cell")}
 
 def var_value(c: T.Cell, text: Bool) -> R(Bytes):
   match c:
@@ -118,86 +114,123 @@ def var_value(c: T.Cell, text: Bool) -> R(Bytes):
       match text:
         case True{}: UTF8.encode(s)
         case False{}: Fail{(22, "expected a binary cell")}
-    case T.Bytes{+b}:
-      ok = Bool.not(text) && List.all(~&2, ~U32, ~(v => U32.is_le(v, 255)), b)
-      Bool.pick(R(Bytes), ok, Done{b}, Fail{(22, "invalid binary cell")})
+    case T.Bytes{+b}: valid_bytes_result(Bool.not(text) && L.valid_bytes(b), b)
     case _: Fail{(22, "expected a variable-width cell")}
 
-type VarData is Data:
-  Var{offsets: Bytes, data: Bytes}
-
-def var_prepend(offset: U32, value: Bytes, v: VarData) -> VarData:
-  Var{offsets, data} = v
-  Var{L.join(L.u32(offset), offsets), L.join(value, data)}
-
-def variable(xs: List<&2, T.Cell>, +text: Bool, +off: U32) -> R(VarData):
+def push_bytes_counted(xs: Bytes, acc: Bytes, n: U32) -> Bytes & U32:
   match xs:
-    case Nil{}: Done{Var{L.u32(off), Nil{}}}
-    case c <> t:
-      do R<VarData>:
-        +v : Bytes <- var_value(c, text)
-        rest : VarData <- variable(t, text, (off + L.length(U32, v) : U32))
-        return var_prepend(off, v, rest)
+    case Nil{}: (acc, n)
+    case h <> t: push_bytes_counted(t, h <> acc, U32.inc(n))
 
-def var_buffers(v: VarData) -> List<&2, Bytes>:
-  Var{off, data} = v
-  [off, data]
+type VarAcc is Data:
+  VarAcc{offsets: Bytes, data: Bytes, off: U32}
 
-def int_bytes(w: U32, s: Bool, +h: U32, +l: U32) -> R(Bytes):
-  +width = w
-  ok = L.integer_fits(width, s, h, l)
-  bytes = List.take(&2, U32, L.join(L.u32(l), L.u32(h)), U32.to_nat((width / 8 : U32)))
-  Bool.pick(R(Bytes), ok, Done{bytes}, Fail{(22, "integer exceeds Arrow field width")})
+def var_step_counted(pair: Bytes & U32, offsets: Bytes, +off: U32) -> R(VarAcc):
+  (next_data, len) = pair
+  Done{VarAcc{L.push_u32(off, offsets), next_data, (off + len : U32)}}
 
-def fixed(c: T.Cell, p: L.Physical) -> R(Bytes):
+def var_step(v: R(Bytes), st: VarAcc) -> R(VarAcc):
+  match v:
+    case Fail{err}: Fail{err}
+    case Done{bytes}:
+      VarAcc{offsets, data, off} = st
+      var_step_counted(push_bytes_counted(bytes, data, 0), offsets, off)
+
+def variable_go(xs: List<&2, T.Cell>, +text: Bool, state: R(VarAcc)) -> R(List<&2, Bytes>):
+  match xs state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{VarAcc{offsets, data, off}}:
+      Done{[List.reverse(&2, U32, L.push_u32(off, offsets)), List.reverse(&2, U32, data)]}
+    case c <> t Done{st}:
+      variable_go(t, text, var_step(var_value(c, text), st))
+
+def push_int_width(w: U32, +h: U32, +l: U32, acc: Bytes) -> Bytes:
+  match w:
+    case 8: (l .&. 255 : U32) <> acc
+    case 16: ((l >> 8n : U32) .&. 255 : U32) <> (l .&. 255 : U32) <> acc
+    case 32: L.push_u32(l, acc)
+    case _: L.push_u32(h, L.push_u32(l, acc))
+
+def push_int(ok: Bool, w: U32, h: U32, l: U32, acc: Bytes) -> R(Bytes):
+  match ok:
+    case True{}: Done{push_int_width(w, h, l, acc)}
+    case False{}: Fail{(22, "integer exceeds Arrow field width")}
+
+def push_zeros(w: U32, acc: Bytes) -> Bytes:
+  match w:
+    case 8: 0 <> acc
+    case 16: 0 <> 0 <> acc
+    case 32: 0 <> 0 <> 0 <> 0 <> acc
+    case _: 0 <> 0 <> 0 <> 0 <> 0 <> 0 <> 0 <> 0 <> acc
+
+def push_fixed(c: T.Cell, p: L.Physical, acc: Bytes) -> R(Bytes):
   match c p:
-    case T.Null{} L.Integer{w, _}: Done{L.zeros((w / 8 : U32))}
-    case T.Null{} L.Real{w}: Done{L.zeros((w / 8 : U32))}
-    case T.Signed{h, l} L.Integer{w, True{}}: int_bytes(w, True{}, h, l)
-    case T.Unsigned{h, l} L.Integer{w, False{}}: int_bytes(w, False{}, h, l)
-    case T.Float{f} L.Real{32}: Done{L.u32(F32.bits(f))}
-    case T.Double{h, l} L.Real{64}: Done{L.join(L.u32(l), L.u32(h))}
+    case T.Null{} L.Integer{w, _}: Done{push_zeros(w, acc)}
+    case T.Null{} L.Real{w}: Done{push_zeros(w, acc)}
+    case T.Signed{+h, +l} L.Integer{+w, True{}}: push_int(L.integer_fits(w, True{}, h, l), w, h, l, acc)
+    case T.Unsigned{+h, +l} L.Integer{+w, False{}}: push_int(L.integer_fits(w, False{}, h, l), w, h, l, acc)
+    case T.Float{f} L.Real{32}: Done{L.push_u32(F32.bits(f), acc)}
+    case T.Double{h, l} L.Real{64}: Done{L.push_u32(h, L.push_u32(l, acc))}
     case _ _: Fail{(22, "cell disagrees with Arrow field type")}
 
-def fixed_data(xs: List<&2, T.Cell>, +p: L.Physical) -> R(Bytes):
-  match xs:
-    case Nil{}: Done{Nil{}}
-    case h <> t:
-      do R<Bytes>:
-        v : Bytes <- fixed(h, p)
-        rest : Bytes <- fixed_data(t, p)
-        return L.join(v, rest)
+def fixed_data_go(xs: List<&2, T.Cell>, +p: L.Physical, state: R(Bytes)) -> R(Bytes):
+  match xs state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{acc}: Done{List.reverse(&2, U32, acc)}
+    case h <> t Done{acc}: fixed_data_go(t, p, push_fixed(h, p, acc))
 
 def payload(p: L.Physical, xs: List<&2, T.Cell>) -> R(List<&2, Bytes>):
   match p:
     case L.Bit{}:
       do R<List<&2, Bytes>>:
-        b : List<&2, Bool> <- bools(xs)
-        return [L.bits(b, 0, 0)]
-    case L.Utf8Type{}:
-      do R<List<&2, Bytes>>:
-        v : VarData <- variable(xs, True{}, 0)
-        return var_buffers(v)
-    case L.Binary{}:
-      do R<List<&2, Bytes>>:
-        v : VarData <- variable(xs, False{}, 0)
-        return var_buffers(v)
+        b : Bytes <- bools_go(xs, 1, 0, Nil{})
+        return [b]
+    case L.Utf8Type{}: variable_go(xs, True{}, Done{VarAcc{Nil{}, Nil{}, 0}})
+    case L.Binary{}: variable_go(xs, False{}, Done{VarAcc{Nil{}, Nil{}, 0}})
     case f:
       do R<List<&2, Bytes>>:
-        data : Bytes <- fixed_data(xs, f)
+        data : Bytes <- fixed_data_go(xs, f, Done{Nil{}})
         return [data]
+
+# Pack validity bitmap and count nulls in a single tail-recursive pass.
+# When all cells are valid (nulls == 0), discard the bitmap without re-scanning.
+type Validity is Data:
+  Validity{nulls: U32, bitmap: Bytes}
+
+def finish_validity(nulls: U32, mask: U32, word: U32, acc: Bytes) -> Validity:
+  match nulls:
+    case 0: Validity{0, Nil{}}
+    case k: Validity{k, L.bits_done(U32.is_eq(mask, 1), word, acc)}
+
+def pack_validity_go(xs: List<&2, T.Cell>, +mask: U32, +word: U32, nulls: U32, acc: Bytes) -> Validity:
+  match xs:
+    case Nil{}: finish_validity(nulls, mask, word, acc)
+    case T.Null{} <> t:
+      +full = U32.is_eq(mask, 128)
+      pack_validity_go(t, Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, word), U32.inc(nulls), L.push_if(full, word, acc))
+    case _ <> t:
+      +full = U32.is_eq(mask, 128)
+      +next_word = (word .|. mask : U32)
+      pack_validity_go(t, Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, next_word), nulls, L.push_if(full, next_word, acc))
 
 type Batch is Data:
   Batch{nodes: List<&2, U32>, buffers: List<&2, Bytes>}
 
-def prepend_column(+valid: List<&2, Bool>, data: List<&2, Bytes>, b: Batch) -> Batch:
+def prepend_column(v: Validity, data: List<&2, Bytes>, b: Batch) -> Batch:
+  Validity{nulls, bitmap} = v
   Batch{nodes, buffers} = b
-  +nulls = null_count(valid)
-  bitmap = Bool.pick(Bytes, U32.is_zero(nulls), Nil{}, L.bits(valid, 0, 0))
   Batch{nulls <> nodes, bitmap <> List.append(&2, Bytes, data, buffers)}
 
 def empty_rows(xs: List<&2, List<&2, T.Cell>>) -> Bool:
-  List.all(~&2, ~(List<&2, T.Cell>), ~(r => List.is_empty(&2, T.Cell, r)), xs)
+  match xs:
+    case Nil{}: True{}
+    case Nil{} <> rest: empty_rows(rest)
+    case _ <> _: False{}
+
+def empty_batch(ok: Bool) -> R(Batch):
+  match ok:
+    case True{}: Done{Batch{Nil{}, Nil{}}}
+    case False{}: Fail{(22, "row has more cells than fields")}
 
 def split_cells(s: L.Split) -> List<&2, T.Cell>:
   L.Parts{cells, _} = s
@@ -209,8 +242,7 @@ def split_rows(s: L.Split) -> List<&2, List<&2, T.Cell>>:
 
 def columns(cols: List<&2, T.Column>, rows: List<&2, List<&2, T.Cell>>) -> R(Batch):
   match cols:
-    case Nil{}:
-      Bool.pick(R(Batch), empty_rows(rows), Done{Batch{Nil{}, Nil{}}}, Fail{(22, "row has more cells than fields")})
+    case Nil{}: empty_batch(empty_rows(rows))
     case T.Column{_, +t} <> tail:
       do R<Batch>:
         p : L.Physical <- physical(L.kind(t), t)
@@ -218,58 +250,85 @@ def columns(cols: List<&2, T.Column>, rows: List<&2, List<&2, T.Cell>>) -> R(Bat
         +xs : List<&2, T.Cell> = split_cells(split)
         bufs : List<&2, Bytes> <- payload(p, xs)
         rest : Batch <- columns(tail, split_rows(split))
-        return prepend_column(map_data(~T.Cell, ~Bool, ~is_valid, xs), bufs, rest)
+        return prepend_column(pack_validity_go(xs, 1, 0, 0, Nil{}), bufs, rest)
 
-def field_nodes(nodes: List<&2, U32>, +nrows: U32) -> Bytes:
+def field_nodes_go(nodes: List<&2, U32>, +nrows: U32, acc: Bytes) -> Bytes:
   match nodes:
-    case Nil{}: Nil{}
-    case h <> t: chunks([L.u64(nrows), L.u64(h), field_nodes(t, nrows)])
+    case Nil{}: List.reverse(&2, U32, acc)
+    case h <> t: field_nodes_go(t, nrows, L.push_u64(h, L.push_u64(nrows, acc)))
 
-def descriptors(bufs: List<&2, Bytes>, +off: U32) -> Bytes:
+type BodyParts is Data:
+  BodyParts{body: Bytes, descriptors: Bytes, body_size: U32, buf_count: U32}
+
+def push_pad_zeros(n: U32, acc: Bytes) -> Bytes:
+  List.reverse.go(&2, U32, L.zeros(n), acc)
+
+type BodyAcc is Data:
+  BodyAcc{body_rev: Bytes, desc_rev: Bytes, off: U32, count: U32}
+
+def body_step_counted(pair: Bytes & U32, desc_rev: Bytes, +off: U32, count: U32) -> BodyAcc:
+  (next_body, +len) = pair
+  +pad = L.pad_size(len, 8)
+  next_desc = L.push_u64(len, L.push_u64(off, desc_rev))
+  BodyAcc{push_pad_zeros(pad, next_body), next_desc, ((off + len : U32) + pad : U32), U32.inc(count)}
+
+# Build padded record body and buffer descriptors in a single pass over buffers.
+def assemble_body(bufs: List<&2, Bytes>, st: BodyAcc) -> BodyParts:
   match bufs:
-    case Nil{}: Nil{}
+    case Nil{}:
+      BodyAcc{body_rev, desc_rev, off, count} = st
+      BodyParts{List.reverse(&2, U32, body_rev), List.reverse(&2, U32, desc_rev), off, count}
     case b <> t:
-      +n = L.length(U32, b)
-      chunks([L.u64(off), L.u64(n), descriptors(t, ((off + n : U32) + L.pad_size(n, 8) : U32))])
+      BodyAcc{body_rev, desc_rev, off, count} = st
+      assemble_body(t, body_step_counted(push_bytes_counted(b, body_rev, 0), desc_rev, off, count))
 
-def pad_buffer(b: Bytes) -> Bytes:
-  L.padded(b, 8)
-
-def record(b: Batch, +nrows: U32) -> Bytes:
-  Batch{+nodes, +buffers} = b
-  +n = L.length(U32, nodes)
-  +body = chunks(map_data(~Bytes, ~Bytes, ~pad_buffer, buffers))
+def record_parts(nodes: List<&2, U32>, +n: U32, +nrows: U32, parts: BodyParts) -> Bytes:
+  BodyParts{body, descs, body_size, buf_count} = parts
   # The vectors of 16-byte structs begin on an eight-byte boundary after their counts.
-  meta = chunks([message(3, 32, L.length(U32, body)), [10,0,24,0,8,0,16,0,20,0,0,0,0,0,0,0],
+  meta = chunks([message(3, 32, body_size), [10,0,24,0,8,0,16,0,20,0,0,0,0,0,0,0],
     L.u32(16), L.u32(0), L.u64(nrows), L.u32(12), L.u32((16 + (16 * n : U32) : U32)),
-    L.u32(0), L.u32(n), field_nodes(nodes, nrows), L.u32(0), L.u32(L.length(Bytes, buffers)),
-    descriptors(buffers, 0)])
+    L.u32(0), L.u32(n), field_nodes_go(nodes, nrows, Nil{}), L.u32(0), L.u32(buf_count), descs])
   frame(meta, body)
 
-def last_group(acc: T.Rows) -> List<&2, T.Rows>:
+def record(b: Batch, nrows: U32) -> Bytes:
+  Batch{+nodes, buffers} = b
+  record_parts(nodes, L.length(U32, nodes), nrows, assemble_body(buffers, BodyAcc{Nil{}, Nil{}, 0, 0}))
+
+def row_groups_done(acc: T.Rows, groups: List<&2, T.Rows>) -> List<&2, T.Rows>:
   match acc:
-    case Nil{}: Nil{}
-    case rows: [List.reverse(&2, List<&2, T.Cell>, rows)]
+    case Nil{}: List.reverse(&2, T.Rows, groups)
+    case final: List.reverse(&2, T.Rows, List.reverse(&2, List<&2, T.Cell>, final) <> groups)
+
+type RowGroupStep is Data:
+  RowGroupStep{acc: T.Rows, remaining: U32, groups: List<&2, T.Rows>}
+
+def row_groups_step(full: Bool, row: List<&2, T.Cell>, acc: T.Rows, remaining: U32, groups: List<&2, T.Rows>) -> RowGroupStep:
+  match full:
+    case True{}: RowGroupStep{Nil{}, T.batch_size(), List.reverse(&2, List<&2, T.Cell>, row <> acc) <> groups}
+    case False{}: RowGroupStep{row <> acc, (remaining - 1 : U32), groups}
+
+def row_groups_go(rows: T.Rows, st: RowGroupStep) -> List<&2, T.Rows>:
+  match rows:
+    case Nil{}:
+      RowGroupStep{acc, _, groups} = st
+      row_groups_done(acc, groups)
+    case Con{row, tail}:
+      RowGroupStep{acc, +remaining, groups} = st
+      row_groups_go(tail, row_groups_step(U32.is_eq(remaining, 1), row, acc, remaining, groups))
 
 def row_groups(rows: T.Rows, acc: T.Rows, remaining: U32) -> List<&2, T.Rows>:
-  match rows remaining:
-    case Nil{} _: last_group(acc)
-    case Con{row, tail} 1:
-      List.reverse(&2, List<&2, T.Cell>, row <> acc) <> row_groups(tail, Nil{}, T.batch_size())
-    case Con{row, tail} n: row_groups(tail, row <> acc, (n - 1 : U32))
+  row_groups_go(rows, RowGroupStep{acc, remaining, Nil{}})
 
-def records(groups: List<&2, T.Rows>, +cols: List<&2, T.Column>) -> R(Bytes):
+def records_go(groups: List<&2, T.Rows>, +cols: List<&2, T.Column>, acc: Bytes) -> R(Bytes):
   match groups:
-    case Nil{}: Done{Nil{}}
+    case Nil{}: Done{List.reverse(&2, U32, push_rev([255,255,255,255,0,0,0,0], acc))}
     case +rows <> rest:
       do R<Bytes>:
         batch : Batch <- columns(cols, rows)
-        later : Bytes <- records(rest, cols)
-        return L.join(record(batch, L.length(List<&2, T.Cell>, rows)), later)
+        records_go(rest, cols, push_rev(record(batch, L.length(List<&2, T.Cell>, rows)), acc))
 
 def encode(table: T.Table) -> R(Bytes):
   T.Table{+cols, rows} = table
   do R<Bytes>:
     defs : List<&2, Bytes> <- fields(cols)
-    data : Bytes <- records(row_groups(rows, Nil{}, T.batch_size()), cols)
-    return chunks([schema(defs), data, [255,255,255,255,0,0,0,0]])
+    records_go(row_groups(rows, Nil{}, T.batch_size()), cols, push_rev(schema(defs), Nil{}))

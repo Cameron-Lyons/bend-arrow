@@ -18,25 +18,31 @@ def literals(parts: List<&2, L.Tokens>) -> L.Checked(Literals):
         vs : Literals <- literals(t)
         return v <> vs
 
-def row_end(found: Bool, rest: L.Tokens, row: Literals, more: L.Tokens -> L.Checked(Rows)) -> L.Checked(Rows):
-  match found rest:
-    case True{} Nil{}: Done{row <> Nil{}}
-    case True{} Con{L.Symbol{44}, tail}:
-      do L.Checked<Rows>:
-        rows : Rows <- more(tail)
-        return row <> rows
-    case _ _: L.error(Rows, "expected comma or end after VALUES row")
+@unsafe def row_end(found: Bool, rest: L.Tokens, row: Literals, acc: Rows) -> L.Checked(Rows):
+  match found:
+    case False{}: L.error(Rows, "expected comma or end after VALUES row")
+    case True{}:
+      match rest:
+        case Nil{}: Done{List.reverse(&2, Literals, row <> acc)}
+        case Con{L.Symbol{44}, tail}: parse_rows_go(tail, row <> acc)
+        case _: L.error(Rows, "expected comma or end after VALUES row")
 
-def row_body(s: P.Split, more: L.Tokens -> L.Checked(Rows)) -> L.Checked(Rows):
+@unsafe def row_cells(r: L.Checked(Literals), found: Bool, rest: L.Tokens, acc: Rows) -> L.Checked(Rows):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{cells}: row_end(found, rest, cells, acc)
+
+@unsafe def row_body(s: P.Split, acc: Rows) -> L.Checked(Rows):
   P.BeforeAfter{fields, found, rest} = s
-  do L.Checked<Rows>:
-    cells : Literals <- literals(P.segments(fields, Nil{}, Nil{}))
-    row_end(found, rest, cells, more)
+  row_cells(literals(P.segments(fields, Nil{}, Nil{})), found, rest, acc)
 
-def parse_rows(fuel: Nat, tokens: L.Tokens) -> L.Checked(Rows):
-  match fuel tokens:
-    case 1n+n Con{L.Symbol{40}, t}: row_body(P.split(t, L.Symbol{41}), rest => parse_rows(n, rest))
-    case _ _: L.error(Rows, "expected parenthesized VALUES row")
+@unsafe def parse_rows_go(tokens: L.Tokens, acc: Rows) -> L.Checked(Rows):
+  match tokens:
+    case Con{L.Symbol{40}, t}: row_body(P.split(t, L.Symbol{41}), acc)
+    case _: L.error(Rows, "expected parenthesized VALUES row")
+
+def parse_rows(tokens: L.Tokens) -> L.Checked(Rows):
+  parse_rows_go(tokens, Nil{})
 
 def drop_close(reversed: L.Tokens) -> L.Checked(L.Tokens):
   match reversed:
@@ -63,11 +69,23 @@ def columns(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
 def integer_kind(+kind: String) -> Bool:
   String.eq(kind, "TINYINT") || String.eq(kind, "SMALLINT") || String.eq(kind, "INTEGER") || String.eq(kind, "INT") || String.eq(kind, "BIGINT")
 
+def merge_int(ok: Bool) -> L.Checked(String):
+  match ok:
+    case True{}: Done{"BIGINT"}
+    case False{}: L.error(String, "incompatible types in VALUES column")
+
+def merge_null_kind(is_null: Bool, prior: String, kind: String) -> L.Checked(String):
+  match is_null:
+    case True{}: Done{prior}
+    case False{}: merge_int(integer_kind(prior) && integer_kind(kind))
+
+def merge_same(same: Bool, prior: String, +kind: String) -> L.Checked(String):
+  match same:
+    case True{}: Done{kind}
+    case False{}: merge_null_kind(String.eq(kind, "NULL"), prior, kind)
+
 def merge(+prior: String, +kind: String) -> L.Checked(String):
-  +same = String.eq(prior, kind) || String.eq(prior, "NULL")
-  ok = same || String.eq(kind, "NULL") || (integer_kind(prior) && integer_kind(kind))
-  result = Bool.pick(String, same, kind, Bool.pick(String, String.eq(kind, "NULL"), prior, "BIGINT"))
-  P.expect(String, ok, result, "incompatible types in VALUES column")
+  merge_same(String.eq(prior, kind) || String.eq(prior, "NULL"), prior, kind)
 
 def merge_row(schema: List<&2, T.Column>, row: Literals) -> L.Checked(List<&2, T.Column>):
   match schema row:
@@ -82,33 +100,37 @@ def merge_row(schema: List<&2, T.Column>, row: Literals) -> L.Checked(List<&2, T
 def finish(schema: List<&2, T.Column>) -> List<&2, T.Column>:
   match schema:
     case Nil{}: Nil{}
-    case T.Column{name, "NULL"} <> rest: T.Column{name, "INTEGER"} <> finish(rest)
-    case c <> rest: c <> finish(rest)
+    case T.Column{name, +t} <> rest: T.Column{name, Bool.pick(String, String.eq(t, "NULL"), "INTEGER", t)} <> finish(rest)
 
-def infer(rows: Rows, schema: List<&2, T.Column>) -> L.Checked(List<&2, T.Column>):
+@unsafe def infer_step(next: L.Checked(List<&2, T.Column>), rest: Rows) -> L.Checked(List<&2, T.Column>):
+  match next:
+    case Fail{err}: Fail{err}
+    case Done{new_schema}: infer(rest, new_schema)
+
+@unsafe def infer(rows: Rows, schema: List<&2, T.Column>) -> L.Checked(List<&2, T.Column>):
   match rows:
     case Nil{}: Done{schema}
-    case h <> t:
-      do L.Checked<List<&2, T.Column>>:
-        new_schema : List<&2, T.Column> <- merge_row(schema, h)
-        infer(t, new_schema)
+    case h <> t: infer_step(merge_row(schema, h), t)
 
 def cells(row: Literals) -> List<&2, T.Cell>:
   match row:
     case Nil{}: Nil{}
     case P.Lit{cell, _, _} <> t: cell <> cells(t)
 
-def table_rows(rows: Rows) -> List<&2, List<&2, T.Cell>>:
+def table_rows_go(rows: Rows, acc: List<&2, List<&2, T.Cell>>) -> List<&2, List<&2, T.Cell>>:
   match rows:
-    case Nil{}: Nil{}
-    case h <> t: cells(h) <> table_rows(t)
+    case Nil{}: List.reverse(&2, List<&2, T.Cell>, acc)
+    case h <> t: table_rows_go(t, cells(h) <> acc)
+
+def table_rows(rows: Rows) -> List<&2, List<&2, T.Cell>>:
+  table_rows_go(rows, Nil{})
 
 def from_split(s: P.Split) -> L.Checked(T.Table):
   P.BeforeAfter{body, _, suffix} = s
   do L.Checked<T.Table>:
     cols : List<&2, T.Column> <- columns(suffix)
-    +toks : L.Tokens <- drop_close(List.reverse(&2, L.Token, body))
-    +rows : Rows <- parse_rows(List.length(&2, L.Token, toks), toks)
+    toks : L.Tokens <- drop_close(List.reverse(&2, L.Token, body))
+    +rows : Rows <- parse_rows(toks)
     schema : List<&2, T.Column> <- infer(rows, cols)
     return T.Table{schema, table_rows(rows)}
 

@@ -4,24 +4,30 @@ import ./arrow_layout.bend as A
 import ./utf8.bend as UTF8
 
 def Bytes() -> Data:
-  List<&2, U32>
+  A.Bytes
 
 def Rows() -> Data:
-  List<&2, List<&2, T.Cell>>
+  T.Rows
 
 def Error() -> Type:
   U32 & String
 
+def push_rev(xs: Bytes(), acc: Bytes()) -> Bytes():
+  List.reverse.go(&2, U32, xs, acc)
+
+def join_go(parts: List<&2, Bytes()>, acc: Bytes()) -> Bytes():
+  match parts:
+    case Nil{}: List.reverse(&2, U32, acc)
+    case p <> rest: join_go(rest, push_rev(p, acc))
+
 def join(parts: List<&2, Bytes()>) -> Bytes():
-  List.concat(&2, U32, parts)
+  join_go(parts, Nil{})
 
 def byte_count(xs: Bytes(), acc: U32) -> U32:
-  match xs:
-    case Nil{}: acc
-    case _ <> rest: byte_count(rest, (acc + 1 : U32))
+  A.length_go(U32, xs, acc)
 
 def le32(+x: U32) -> Bytes():
-  [(x .&. 255 : U32), ((x >> 8n) .&. 255 : U32), ((x >> 16n) .&. 255 : U32), (x >> 24n : U32)]
+  A.u32(x)
 
 # A U32 varint needs at most five bytes. Compact Thrift zigzags signed integers.
 def varint.go(fuel: Nat, +n: U32, small: Bool) -> Bytes():
@@ -60,30 +66,37 @@ def type_id(kind: A.Physical) -> U32:
     case A.Real{64}: 5
     case _: 6
 
-def integer(+w: U32, signed: Bool, +hi: U32, +lo: U32) -> Result<&1, &1, Error(), Bytes()>:
-  bytes = Bool.pick(Bytes(), U32.is_eq(w, 64), join([le32(lo), le32(hi)]), le32(lo))
-  Bool.pick(Result<&1, &1, Error(), Bytes()>, A.integer_fits(w, signed, hi, lo), Done{bytes}, Fail{(22, "Parquet integer out of range")})
+def push_int_bytes_ok(w: U32, hi: U32, lo: U32, acc: Bytes()) -> Result<&1, &1, Error(), Bytes()>:
+  match w:
+    case 64: Done{A.push_u32(hi, A.push_u32(lo, acc))}
+    case _: Done{A.push_u32(lo, acc)}
 
-def binary(+bytes: Bytes(), ok: Bool) -> Result<&1, &1, Error(), Bytes()>:
+def push_int_bytes(ok: Bool, w: U32, hi: U32, lo: U32, acc: Bytes()) -> Result<&1, &1, Error(), Bytes()>:
+  match ok:
+    case False{}: Fail{(22, "Parquet integer out of range")}
+    case True{}: push_int_bytes_ok(w, hi, lo, acc)
+
+def push_binary_checked(+bytes: Bytes(), ok: Bool, acc: Bytes()) -> Result<&1, &1, Error(), Bytes()>:
   match ok:
     case False{}: Fail{(22, "BLOB cell contains a non-byte value")}
-    case True{}: Done{List.append(&2, U32, le32(byte_count(bytes, 0)), bytes)}
+    case True{}:
+      +n = A.length(U32, bytes)
+      Done{push_rev(bytes, A.push_u32(n, acc))}
 
-# Boolean values are packed together after null cells have been omitted.
-def plain(cell: T.Cell, kind: A.Physical) -> Result<&1, &1, Error(), Bytes()>:
+def push_utf8_result(r: Result<&1, &1, Error(), Bytes()>, acc: Bytes()) -> Result<&1, &1, Error(), Bytes()>:
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{bytes}: push_binary_checked(bytes, True{}, acc)
+
+def push_plain(cell: T.Cell, kind: A.Physical, acc: Bytes()) -> Result<&1, &1, Error(), Bytes()>:
   match cell kind:
-    case T.Null{} _: Done{Nil{}}
-    case T.Signed{hi, lo} A.Integer{w, True{}}: integer(w, True{}, hi, lo)
-    case T.Unsigned{hi, lo} A.Integer{w, False{}}: integer(w, False{}, hi, lo)
-    case T.Boolean{b} A.Bit{}: Done{[A.flag(b)]}
-    case T.Float{value} A.Real{32}: Done{le32(F32.bits(value))}
-    case T.Double{hi, lo} A.Real{64}: Done{join([le32(lo), le32(hi)])}
-    case T.Bytes{+bs} A.Binary{}:
-      binary(bs, List.all(~&2, ~U32, ~(b => U32.is_le(b, 255)), bs))
-    case T.Utf8{s} A.Utf8Type{}:
-      do Result<&1, &1, Error(), Bytes()>:
-        bytes : Bytes() <- UTF8.encode(s)
-        binary(bytes, True{})
+    case T.Null{} _: Done{acc}
+    case T.Signed{+hi, +lo} A.Integer{+w, True{}}: push_int_bytes(A.integer_fits(w, True{}, hi, lo), w, hi, lo, acc)
+    case T.Unsigned{+hi, +lo} A.Integer{+w, False{}}: push_int_bytes(A.integer_fits(w, False{}, hi, lo), w, hi, lo, acc)
+    case T.Float{value} A.Real{32}: Done{A.push_u32(F32.bits(value), acc)}
+    case T.Double{hi, lo} A.Real{64}: Done{A.push_u32(hi, A.push_u32(lo, acc))}
+    case T.Bytes{+bs} A.Binary{}: push_binary_checked(bs, A.valid_bytes(bs), acc)
+    case T.Utf8{s} A.Utf8Type{}: push_utf8_result(UTF8.encode(s), acc)
     case _ _: Fail{(22, "Parquet cell does not match its column type")}
 
 def defined(cell: T.Cell) -> U32:
@@ -94,21 +107,32 @@ def defined(cell: T.Cell) -> U32:
 type Slice is Data:
   Slice{levels: Bytes(), values: Bytes(), tails: Rows()}
 
-# Peel one cell from each row. Passing the remaining row tails to the next
-# column keeps total traversal proportional to the number of cells.
-def prepend_cell(others: Slice, cell: T.Cell, tail: List<&2, T.Cell>, bytes: Bytes()) -> Slice:
-  Slice{levels, values, tails} = others
-  Slice{defined(cell) <> levels, List.append(&2, U32, bytes, values), tail <> tails}
-
-def slice(rows: Rows(), +kind: A.Physical) -> Result<&1, &1, Error(), Slice>:
+# Peel one cell from each row in a single tail-recursive pass.
+def slice_bool_go(rows: Rows(), levels: Bytes(), +mask: U32, word: U32, values: Bytes(), tails: Rows()) -> Result<&1, &1, Error(), Slice>:
   match rows:
-    case Nil{}: Done{Slice{Nil{}, Nil{}, Nil{}}}
+    case Nil{}: Done{Slice{List.reverse(&2, U32, levels), A.bits_done(U32.is_eq(mask, 1), word, values), List.reverse(&2, List<&2, T.Cell>, tails)}}
     case Nil{} <> _: Fail{(22, "Parquet row has too few cells")}
-    case (+cell <> tail) <> rest:
-      do Result<&1, &1, Error(), Slice>:
-        bytes : Bytes() <- plain(cell, kind)
-        others : Slice <- slice(rest, kind)
-        return prepend_cell(others, cell, tail, bytes)
+    case (T.Null{} <> tail) <> rest:
+      slice_bool_go(rest, 0 <> levels, mask, word, values, tail <> tails)
+    case (T.Boolean{b} <> tail) <> rest:
+      +full = U32.is_eq(mask, 128)
+      +next_word = A.bit_or(b, word, mask)
+      slice_bool_go(rest, 1 <> levels, Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, next_word), A.push_if(full, next_word, values), tail <> tails)
+    case _ <> _: Fail{(22, "Parquet cell does not match its column type")}
+
+def slice_other_go(rows: Rows(), +kind: A.Physical, levels: Bytes(), values: Result<&1, &1, Error(), Bytes()>, tails: Rows()) -> Result<&1, &1, Error(), Slice>:
+  match rows values:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{vs}:
+      Done{Slice{List.reverse(&2, U32, levels), List.reverse(&2, U32, vs), List.reverse(&2, List<&2, T.Cell>, tails)}}
+    case Nil{} <> _ _: Fail{(22, "Parquet row has too few cells")}
+    case (+cell <> tail) <> rest Done{vs}:
+      slice_other_go(rest, kind, defined(cell) <> levels, push_plain(cell, kind, vs), tail <> tails)
+
+def slice(rows: Rows(), kind: A.Physical) -> Result<&1, &1, Error(), Slice>:
+  match kind:
+    case A.Bit{}: slice_bool_go(rows, Nil{}, 1, 0, Nil{}, Nil{})
+    case k: slice_other_go(rows, k, Nil{}, Done{Nil{}}, Nil{})
 
 # Definition levels use RLE for uniform groups and packed bytes for mixed
 # groups. Grouping at eight-value boundaries avoids padding before a later
@@ -144,38 +168,37 @@ def level_push(count: U32, +bits: U32, state: LevelState, uniform: Bool) -> Leve
     case LevelState{PackedLevels{n, bytes}, parts} False{}: LevelState{PackedLevels{(n + 1 : U32), bits <> bytes}, parts}
     case LevelState{old, parts} False{}: LevelState{PackedLevels{1, [bits]}, level_flush(old, parts)}
 
-def level_emit(+count: U32, +bits: U32, state: LevelState) -> LevelState:
-  uniform = U32.is_zero(bits) || U32.is_eq(bits, ((1 << U32.to_nat(count)) - 1 : U32))
+def level_emit(count: U32, full_mask: U32, +bits: U32, state: LevelState) -> LevelState:
+  uniform = U32.is_zero(bits) || U32.is_eq(bits, full_mask)
   level_push(count, bits, state, uniform)
-
-def level_ready(bits: U32, state: LevelState, full: Bool) -> LevelState:
-  match full:
-    case True{}: level_emit(8, bits, state)
-    case False{}: state
 
 def level_result(state: LevelState) -> Bytes():
   LevelState{run, parts} = state
   join(List.reverse(&2, Bytes(), level_flush(run, parts)))
 
-def level_finish(count: U32, bits: U32, state: LevelState) -> Bytes():
+def level_finish(count: U32, mask: U32, bits: U32, state: LevelState) -> Bytes():
   match count:
     case 0: level_result(state)
-    case n: level_result(level_emit(n, bits, state))
+    case n: level_result(level_emit(n, (mask - 1 : U32), bits, state))
 
-def levels.go(xs: Bytes(), +count: U32, bits: U32, state: LevelState) -> Bytes():
+def level_step_state(full: Bool, bits: U32, state: LevelState) -> LevelState:
+  match full:
+    case True{}: level_emit(8, 255, bits, state)
+    case False{}: state
+
+def levels.go(xs: Bytes(), count: U32, +mask: U32, bits: U32, state: LevelState) -> Bytes():
   match xs:
-    case Nil{}: level_finish(count, bits, state)
+    case Nil{}: level_finish(count, mask, bits, state)
     case h <> t:
-      +word = (bits .|. (h << U32.to_nat(count)) : U32)
-      +next = ((count + 1) .&. 7 : U32)
-      +full = U32.is_zero(next)
-      levels.go(t, next, Bool.pick(U32, full, 0, word), level_ready(word, state, full))
+      +full = U32.is_eq(mask, 128)
+      +next_bits = A.bit_or(U32.is_ne(h, 0), bits, mask)
+      levels.go(t, Bool.pick(U32, full, 0, U32.inc(count)), Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, next_bits), level_step_state(full, next_bits, state))
 
 def level_bytes(xs: Bytes()) -> Bytes():
-  levels.go(xs, 0, 0, LevelState{NoLevels{}, Nil{}})
+  levels.go(xs, 0, 1, 0, LevelState{NoLevels{}, Nil{}})
 
 def data_page(rows: U32, +payload: Bytes()) -> Bytes():
-  +size = number(byte_count(payload, 0))
+  +size = number(A.length(U32, payload))
   # PageHeader, then DataPageHeader with PLAIN values and RLE levels.
   join([[21, 0, 21], size, [21], size, [44, 21], number(rows), [21, 0, 21, 6, 21, 6, 0, 0], payload])
 
@@ -186,15 +209,23 @@ def i32_field(delta: U32, n: U32) -> Bytes():
 def i64_field(delta: U32, n: U32) -> Bytes():
   ((delta << 4n) .|. 6 : U32) <> number(n)
 
+def converted_unsigned(width: U32) -> U32:
+  match width:
+    case 8: 11
+    case 16: 12
+    case 32: 13
+    case 64: 14
+    case _: 0
+
+def converted_signed(width: U32) -> U32:
+  match width:
+    case 8: 15
+    case _: 16
+
 def converted_int(width: U32, signed: Bool) -> U32:
-  match width signed:
-    case 8 False{}: 11
-    case 16 False{}: 12
-    case 32 False{}: 13
-    case 64 False{}: 14
-    case 8 True{}: 15
-    case _ True{}: 16
-    case _ _: 0
+  match signed:
+    case False{}: converted_unsigned(width)
+    case True{}: converted_signed(width)
 
 def annotation(kind: A.Physical) -> Bytes():
   match kind:
@@ -236,80 +267,63 @@ def within_limit(ok: Bool) -> Result<&1, &1, Error(), Unit>:
 type Page is Data:
   Page{bytes: Bytes(), tails: Rows()}
 
-def bool_bytes(xs: Bytes()) -> List<&2, Bool>:
-  match xs:
-    case Nil{}: Nil{}
-    case h <> t: U32.is_ne(h, 0) <> bool_bytes(t)
-
-def packed_values(kind: A.Physical, bs: Bytes()) -> Bytes():
-  match kind:
-    case A.Bit{}: A.bits(bool_bytes(bs), 0, 0)
-    case _: bs
-
-def make_page(kind: A.Physical, count: U32, cells: Slice) -> Page:
+def make_page(count: U32, cells: Slice) -> Page:
   Slice{level_list, values, tails} = cells
   +levels = level_bytes(level_list)
-  Page{data_page(count, join([le32(byte_count(levels, 0)), levels, packed_values(kind, values)])), tails}
+  Page{data_page(count, join([le32(A.length(U32, levels)), levels, values])), tails}
 
-def get_page(pair: Page) -> Bytes():
-  Page{page, _} = pair
-  page
+type ColState is Data:
+  ColState{rows: Rows(), offset: U32, schema: List<&2, Bytes()>, chunks: List<&2, Bytes()>, pages: List<&2, Bytes()>}
 
-def get_tails(pair: Page) -> Rows():
-  Page{_, tails} = pair
-  tails
+def col_push(made: Page, +kind: A.Physical, +path: Bytes(), +count: U32, +offset: U32,
+  schema: List<&2, Bytes()>, chunks: List<&2, Bytes()>, pages: List<&2, Bytes()>) -> Result<&1, &1, Error(), ColState>:
+  Page{+page, tails} = made
+  +size = A.length(U32, page)
+  do Result<&1, &1, Error(), ColState>:
+    within_limit(U32.is_le(size, (2147483647 - offset : U32)))
+    return ColState{tails, (offset + size : U32), leaf(kind, path) <> schema, column_chunk(kind, path, count, size, offset) <> chunks, page <> pages}
 
-def prepend_column(others: Parts, +kind: A.Physical, +path: Bytes(), count: U32, size: U32, offset: U32, page: Bytes()) -> Parts:
-  Parts{schema, chunks, pages, end} = others
-  Parts{leaf(kind, path) <> schema, column_chunk(kind, path, count, size, offset) <> chunks, page <> pages, end}
+def col_step(col: T.Column, st: ColState, +count: U32) -> Result<&1, &1, Error(), ColState>:
+  T.Column{name, +sql_type} = col
+  ColState{rows, offset, schema, chunks, pages} = st
+  do Result<&1, &1, Error(), ColState>:
+    +kind : A.Physical <- physical(A.kind(sql_type), sql_type)
+    +raw : Bytes() <- UTF8.encode(name)
+    path : Bytes() = join([varint(A.length(U32, raw)), raw])
+    cells : Slice <- slice(rows, kind)
+    col_push(make_page(count, cells), kind, path, count, offset, schema, chunks, pages)
 
-def columns(cols: List<&2, T.Column>, rows: Rows(), +count: U32, +offset: U32) -> Result<&1, &1, Error(), Parts>:
-  match cols:
-    case Nil{}:
+def columns_go(cols: List<&2, T.Column>, +count: U32, state: Result<&1, &1, Error(), ColState>) -> Result<&1, &1, Error(), Parts>:
+  match cols state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{ColState{rows, offset, schema, chunks, pages}}:
       do Result<&1, &1, Error(), Parts>:
         remaining(rows)
-        return Parts{Nil{}, Nil{}, Nil{}, offset}
-    case T.Column{name, +sql_type} <> rest:
-      do Result<&1, &1, Error(), Parts>:
-        +kind : A.Physical <- physical(A.kind(sql_type), sql_type)
-        +raw : Bytes() <- UTF8.encode(name)
-        +path : Bytes() = join([varint(byte_count(raw, 0)), raw])
-        cells : Slice <- slice(rows, kind)
-        +result : Page = make_page(kind, count, cells)
-        +page : Bytes() = get_page(result)
-        +size : U32 = byte_count(page, 0)
-        within_limit(U32.is_le(size, (2147483647 - offset : U32)))
-        others : Parts <- columns(rest, get_tails(result), count, (offset + size : U32))
-        return prepend_column(others, kind, path, count, size, offset, page)
+        return Parts{List.reverse(&2, Bytes(), schema), List.reverse(&2, Bytes(), chunks), List.reverse(&2, Bytes(), pages), offset}
+    case col <> rest Done{st}:
+      columns_go(rest, count, col_step(col, st, count))
 
-def row_count(rows: Rows(), acc: U32) -> U32:
-  match rows:
-    case Nil{}: acc
-    case _ <> tail: row_count(tail, (acc + 1 : U32))
+def columns(cols: List<&2, T.Column>, rows: Rows(), count: U32, offset: U32) -> Result<&1, &1, Error(), Parts>:
+  columns_go(cols, count, Done{ColState{rows, offset, Nil{}, Nil{}, Nil{}}})
 
-def col_count(cols: List<&2, T.Column>, acc: U32) -> U32:
-  match cols:
-    case Nil{}: acc
-    case _ <> tail: col_count(tail, (acc + 1 : U32))
-
-def body(chunks: List<&2, Bytes()>, pages: List<&2, Bytes()>, end: U32, cols: U32, +rows: U32) -> Bytes() & Bytes():
+def body(chunks: List<&2, Bytes()>, pages: List<&2, Bytes()>, end: U32, cols: U32, +rows: U32) -> List<&2, Bytes()> & Bytes():
   match rows:
     case 0: (Nil{}, [12])
     case _:
       group = join([[28, 25], structs(cols), join(chunks), [22], number((end - 4 : U32)), [22], number(rows), [0]])
-      (join(pages), group)
+      (pages, group)
 
 def magic() -> Bytes():
   [80, 65, 82, 49]
 
-def footer(schema: List<&2, Bytes()>, +cols: U32, rows: U32, end: U32, content: Bytes() & Bytes()) -> Result<&1, &1, Error(), Bytes()>:
-  (data, groups) = content
+def footer(schema: List<&2, Bytes()>, +cols: U32, rows: U32, end: U32, content: List<&2, Bytes()> & Bytes()) -> Result<&1, &1, Error(), Bytes()>:
+  (pages, groups) = content
   # FileMetaData.schema starts with the root group, then one leaf per column.
-  +footer = join([[21, 2, 25], structs((cols + 1 : U32)), [72, 6, 115, 99, 104, 101, 109, 97, 21], number(cols), [0], join(schema), [22], number(rows), [25], groups, [0]])
-  +length = byte_count(footer, 0)
+  +foot = join([[21, 2, 25], structs((cols + 1 : U32)), [72, 6, 115, 99, 104, 101, 109, 97, 21], number(cols), [0], join(schema), [22], number(rows), [25], groups, [0]])
+  +length = A.length(U32, foot)
   do Result<&1, &1, Error(), Bytes()>:
     within_limit(U32.is_le((length + 8 : U32), (2147483647 - end : U32)))
-    return join([magic(), data, footer, le32(length), magic()])
+    return join(magic() <> List.append(&2, Bytes(), pages, [foot, le32(length), magic()]))
 
 def assemble(parts: Parts, +cols: U32, +rows: U32) -> Result<&1, &1, Error(), Bytes()>:
   Parts{schema, chunks, pages, +end} = parts
@@ -319,8 +333,8 @@ def encode(table: T.Table) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
   match table:
     case T.Table{Nil{}, _}: Fail{(22, "Parquet requires at least one column")}
     case T.Table{+cols, +rows}:
-      +count = row_count(rows, 0)
+      +count = A.length(List<&2, T.Cell>, rows)
       do Result<&1, &1, Error(), Bytes()>:
         within_limit(U32.is_lt(count, 2147483648))
         parts : Parts <- columns(cols, rows, count, 4)
-        assemble(parts, col_count(cols, 0), count)
+        assemble(parts, A.length(T.Column, cols), count)
