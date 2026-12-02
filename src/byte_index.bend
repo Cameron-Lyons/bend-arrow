@@ -30,10 +30,19 @@ def drop(bs: Bytes, offset: U32) -> Maybe<&2, Bytes>:
     case _ <> tail k: drop(tail, (k - 1 : U32))
     case Nil{} _: None{}
 
+def suffix_drop(block: Maybe<&2, Bytes>, rem: U32) -> Maybe<&2, Bytes>:
+  match block:
+    case None{}: None{}
+    case Some{bs}: drop(bs, rem)
+
+def suffix_checked(in_bounds: Bool, n: U32, blocks: ListIndex.Index(Bytes), +offset: U32) -> Maybe<&2, Bytes>:
+  match in_bounds:
+    case False{}: None{}
+    case True{}:
+      # Blocks are stored newest first.
+      i = ((n >> 8n) - (offset >> 8n) : U32)
+      suffix_drop(ListIndex.seek(Bytes, blocks, i), (offset .&. 255 : U32))
+
 def suffix(index: Index, +offset: U32) -> Maybe<&2, Bytes>:
-  Index{n, blocks} = index
-  # Blocks are stored newest first. An offset past the last block misses the
-  # index; one past EOF within the final block is rejected by drop.
-  i = ((n >> 8n) - (offset >> 8n) : U32)
-  block = ListIndex.seek(Bytes, blocks, i)
-  Maybe.bind(&2, Bytes, Bytes, block, bs => drop(bs, (offset .&. 255 : U32)))
+  Index{+n, blocks} = index
+  suffix_checked(U32.is_le(offset, n), n, blocks, offset)

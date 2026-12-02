@@ -30,15 +30,15 @@ def range_name(tokens: L.Tokens) -> L.Checked(String):
     case L.Keyword{"AS"} <> L.Name{_} <> L.Symbol{40} <> L.Name{name} <> L.Symbol{41} <> Nil{}: Done{name}
     case _: L.error(String, "expected range(n) or range(n) AS t(column)")
 
-def range_rows(n: Nat, +value: U32, acc: List<&2, List<&2, T.Cell>>) -> List<&2, List<&2, T.Cell>>:
-  match n:
-    case 0n: List.reverse(&2, List<&2, T.Cell>, acc)
-    case 1n+k: range_rows(k, U32.inc(value), (T.Signed{0, value} <> Nil{}) <> acc)
+@unsafe def range_rows(left: U32, +value: U32, acc: T.Rows) -> T.Rows:
+  match left:
+    case 0: List.reverse(&2, List<&2, T.Cell>, acc)
+    case k: range_rows((k - 1 : U32), U32.inc(value), (T.Signed{0, value} <> Nil{}) <> acc)
 
 def range_table(n: P.Literal, name: String) -> L.Checked(T.Table):
   match n:
     case P.Lit{T.Signed{0, count}, _, _}:
-      Done{T.Table{T.Column{name, "BIGINT"} <> Nil{}, range_rows(U32.to_nat(count), 0, Nil{})}}
+      Done{T.Table{T.Column{name, "BIGINT"} <> Nil{}, range_rows(count, 0, Nil{})}}
     case _: L.error(T.Table, "range expects a nonnegative 32-bit bound")
 
 def file_table(func: String, +path: String, tables: List<&2, Entry>) -> L.Checked(T.Table):
@@ -154,11 +154,3 @@ def file_path(tokens: L.Tokens) -> Maybe<&2, String>:
     case L.Keyword{"CREATE"} <> tail: create_path(tail)
     case L.Keyword{"INSERT"} <> L.Keyword{"INTO"} <> L.Name{_} <> tail: select_path(tail)
     case ts: select_path(ts)
-
-def file_tokens(result: L.Checked(L.Tokens)) -> Maybe<&2, String>:
-  match result:
-    case Done{ts}: file_path(ts)
-    case Fail{_}: None{}
-
-def source_path(sql: String) -> Maybe<&2, String>:
-  file_tokens(L.tokenize(sql))

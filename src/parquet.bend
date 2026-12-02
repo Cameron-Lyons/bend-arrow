@@ -8,14 +8,14 @@ import ./parquet_read.bend as Reader
 
 # Double single quotes inside a SQL string literal. Backslashes and UTF-8
 # characters retain their ordinary meaning in a standard SQL string literal.
-def path_literal.tail(path: String) -> String:
+def path_literal_go(path: String, acc: String) -> String:
   match path:
-    case SNil{}: "'"
-    case SCon{Chr{39}, t}: SCon{Chr{39}, SCon{Chr{39}, path_literal.tail(t)}}
-    case SCon{c, t}: SCon{c, path_literal.tail(t)}
+    case SNil{}: String.reverse(SCon{Chr{39}, acc})
+    case SCon{Chr{39}, t}: path_literal_go(t, SCon{Chr{39}, SCon{Chr{39}, acc}})
+    case SCon{c, t}: path_literal_go(t, SCon{c, acc})
 
 def path_literal(path: String) -> String:
-  SCon{Chr{39}, path_literal.tail(path)}
+  path_literal_go(path, SCon{Chr{39}, SNil{}})
 
 # A table expression for use after FROM.
 def scan(path: String) -> String:
@@ -24,10 +24,15 @@ def scan(path: String) -> String:
 def select_sql(path: String) -> String:
   "SELECT * FROM " ++ scan(path)
 
+def decode_table(r: F.Outcome(F.Bytes)) -> F.Outcome(T.Table):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{bs}: Reader.decode(bs)
+
 def read_table(path: String) -> IO(F.Outcome(T.Table)):
   do IO<F.Outcome(T.Table)>:
     bytes : F.Outcome(F.Bytes) <- F.read(path)
-    return Result.bind(&1, &1, U32 & String, F.Bytes, T.Table, bytes, x => Reader.decode(x))
+    return decode_table(bytes)
 
 def write_table(table: T.Table, path: String) -> IO(F.Outcome(Unit)):
   F.create(path, Writer.encode(table))

@@ -222,11 +222,14 @@ def read_column(kind: A.Physical, n: U32, nulls: U32, bufs: Buffers) -> F.R(Colu
         return ColumnData{cells, t}
     case _ _: F.fail(ColumnData, "missing column buffers")
 
-def prepend(cells: ArrayData.Cells, rows: Rows) -> Rows:
+def prepend_go(cells: ArrayData.Cells, rows: Rows, acc: Rows) -> Rows:
   match cells rows:
-    case Nil{} _: Nil{}
-    case h <> t Nil{}: [h] <> prepend(t, Nil{})
-    case h <> t row <> rest: (h <> row) <> prepend(t, rest)
+    case Nil{} _: List.reverse(&2, List<&2, T.Cell>, acc)
+    case h <> t Nil{}: prepend_go(t, Nil{}, [h] <> acc)
+    case h <> t row <> rest: prepend_go(t, rest, (h <> row) <> acc)
+
+def prepend(cells: ArrayData.Cells, rows: Rows) -> Rows:
+  prepend_go(cells, rows, Nil{})
 
 def get_cells(c: ColumnData) -> ArrayData.Cells:
   ColumnData{cells, _} = c
@@ -261,6 +264,11 @@ def rows(fields: Fields, nodes: Pairs, bufs: Buffers, +n: U32, +reg: D.Registry)
         return prepend(get_cells(c), more)
     case _ _: F.fail(Rows, "field node count differs from schema")
 
+@unsafe def empty_rows_n(n: U32, acc: Rows) -> Rows:
+  match n:
+    case 0: acc
+    case k: empty_rows_n((k - 1 : U32), Nil{} <> acc)
+
 # A zero-column batch can advertise any row count in a few metadata bytes.
 # Bound that expansion while preserving empty rows from ordinary streams.
 def batch_rows(fields: Fields, nodes: Pairs, bs: Buffers, +n: U32, reg: D.Registry) -> F.R(Rows):
@@ -269,7 +277,7 @@ def batch_rows(fields: Fields, nodes: Pairs, bs: Buffers, +n: U32, reg: D.Regist
       do F.R<Rows>:
         F.check(List.is_empty(&2, Pair64, nodes) && List.is_empty(&2, ArrayData.Buffer, bs), "unexpected data for zero-column batch")
         F.check(U32.is_le(n, 1048576), "zero-column batch exceeds empty-row materialization limit")
-        return List.replicate(List<&2, T.Cell>, U32.to_nat(n), Nil{})
+        return empty_rows_n(n, Nil{})
     case _: rows(fields, nodes, bs, n, reg)
 
 type Batch is Data:
@@ -412,6 +420,6 @@ def first(f: Frame) -> F.R(T.Table):
 
 def decode(+bytes: List<&2, U32>) -> Result<&1, &1, (U32 & String), T.Table>:
   do F.R<T.Table>:
-    F.check(List.all(~&2, ~U32, ~(b => U32.is_le(b, 255)), bytes), "non-byte input")
+    F.check(A.valid_bytes(bytes), "non-byte input")
     f : Frame <- next(bytes)
     first(f)

@@ -17,11 +17,6 @@ def emit(b: U32, out: Output) -> Output:
   +size = (n + 1 : U32)
   remember(size, checkpoints, b <> rev, U32.is_zero((size .&. 63 : U32)))
 
-def literals(bs: W.Bytes, out: Output) -> Output:
-  match bs:
-    case Nil{}: out
-    case h <> t: literals(t, emit(h, out))
-
 def from_checkpoint(found: Maybe<&2, W.Bytes>, skip: U32) -> W.R(W.Bytes):
   match found:
     case None{}: W.fail(W.Bytes, "Snappy copy outside decoded prefix")
@@ -36,22 +31,26 @@ def history(out: Output, +end: U32, recent: Bool) -> W.R(W.Bytes):
       index = ((size >> 6n) - ((end + skip) >> 6n) : U32)
       from_checkpoint(Index.seek(W.Bytes, checkpoints, index), skip)
 
-def window(bs: W.Bytes, n: U32, acc: W.Bytes) -> W.R(W.Bytes):
-  match bs n:
-    case _ 0: Done{acc}
-    case h <> t k: window(t, (k - 1 : U32), h <> acc)
-    case Nil{} _: W.fail(W.Bytes, "truncated Snappy copy source")
+@unsafe def window(n: U32, bs: W.Bytes, acc: W.Bytes) -> W.R(W.Bytes):
+  match n:
+    case 0: Done{acc}
+    case k:
+      match bs:
+        case h <> t: window((k - 1 : U32), t, h <> acc)
+        case Nil{}: W.fail(W.Bytes, "truncated Snappy copy source")
 
 # An overlapping copy repeats the original source bytes. A Snappy command
 # emits at most 64 bytes, so its forward-ordered window is small.
-def replay(n: Nat, bytes: W.Bytes, +cycle: W.Bytes, out: Output) -> W.R(Output):
-  match n bytes:
-    case 0n _: Done{out}
-    case 1n+p h <> t: replay(p, t, cycle, emit(h, out))
-    case 1n+p Nil{}:
-      match cycle:
-        case +h <> +t: replay(p, t, h <> t, emit(h, out))
-        case Nil{}: W.fail(Output, "empty Snappy copy source")
+@unsafe def replay(n: U32, bytes: W.Bytes, +cycle: W.Bytes, out: Output) -> W.R(Output):
+  match n:
+    case 0: Done{out}
+    case k:
+      match bytes:
+        case h <> t: replay((k - 1 : U32), t, cycle, emit(h, out))
+        case Nil{}:
+          match cycle:
+            case +h <> +t: replay((k - 1 : U32), t, h <> t, emit(h, out))
+            case Nil{}: W.fail(Output, "empty Snappy copy source")
 
 def copy(+n: U32, +offset: U32, +out: Output) -> W.R(Output):
   Out{+size, _, _} = out
@@ -59,60 +58,103 @@ def copy(+n: U32, +offset: U32, +out: Output) -> W.R(Output):
   +end = (size - offset + span : U32)
   do W.R<Output>:
     source : W.Bytes <- history(out, end, U32.is_lt((size - end : U32), 64))
-    +bytes : W.Bytes <- window(source, span, Nil{})
-    replay(U32.to_nat(n), bytes, bytes, out)
+    +bytes : W.Bytes <- window(span, source, Nil{})
+    replay(n, bytes, bytes, out)
 
-def length(tag: U32, extended: Bool) -> W.P(U32):
-  match extended:
-    case False{}: W.P.pure(U32, (tag + 1 : U32))
+@unsafe def emit_literals(n: U32, bs: W.Bytes, out: Output) -> W.R(W.Bytes & Output):
+  match n:
+    case 0: Done{(bs, out)}
+    case k:
+      match bs:
+        case Nil{}: W.fail(W.Bytes & Output, "truncated byte span")
+        case h <> t: emit_literals((k - 1 : U32), t, emit(h, out))
+
+def emit_literals_checked(ok: Bool, n: U32, bs: W.Bytes, out: Output) -> W.R(W.Bytes & Output):
+  match ok:
+    case True{}: emit_literals(n, bs, out)
+    case False{}: W.fail(W.Bytes & Output, "Snappy literal exceeds declared output")
+
+def literal_ext_ok(ok: Bool, n: U32, left: U32, rest: W.Bytes, out: Output) -> W.R(W.Bytes & Output):
+  match ok:
+    case False{}: W.fail(W.Bytes & Output, "Snappy literal length overflow")
     case True{}:
-      do W.P<U32>:
-        bs : W.Bytes <- W.take((tag - 59 : U32))
-        +n : U32 = W.little(bs)
-        W.lift(Unit, W.check(U32.is_ne(n, 4294967295), "Snappy literal length overflow"))
-        return (n + 1 : U32)
+      +len = (n + 1 : U32)
+      emit_literals_checked(U32.is_le(len, left), len, rest, out)
 
-def copy_offset(tag: U32, kind: U32) -> W.P(U32):
-  match kind:
-    case 1:
-      do W.P<U32>:
-        b : U32 <- W.byte
-        return (b + ((tag .&. 224) << 3n) : U32)
-    case 2:
-      do W.P<U32>:
-        bs : W.Bytes <- W.take(2)
-        return W.little(bs)
-    case _: W.le32
+def literal_ext_len(r: W.R(W.Bytes & W.Bytes), left: U32, out: Output) -> W.R(W.Bytes & Output):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (rest, len_bs) = pair
+      +n = W.little(len_bs)
+      literal_ext_ok(U32.is_ne(n, 4294967295), n, left, rest, out)
 
-def command(+tag: U32, kind: U32, +left: U32, +out: Output) -> W.P(Output):
+def literal_cmd(extended: Bool, short: U32, left: U32, out: Output, bs: W.Bytes) -> W.R(W.Bytes & Output):
+  match extended:
+    case False{}:
+      +n = (short + 1 : U32)
+      emit_literals_checked(U32.is_le(n, left), n, bs, out)
+    case True{}: literal_ext_len(W.take.go((short - 59 : U32), bs, Nil{}), left, out)
+
+def run_copy_result(r: W.R(Output), rest: W.Bytes) -> W.R(W.Bytes & Output):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{next}: Done{(rest, next)}
+
+def run_copy_checked(ok: Bool, n: U32, offset: U32, out: Output, rest: W.Bytes) -> W.R(W.Bytes & Output):
+  match ok:
+    case False{}: W.fail(W.Bytes & Output, "invalid Snappy copy")
+    case True{}: run_copy_result(copy(n, offset, out), rest)
+
+def run_copy(+n: U32, +offset: U32, +left: U32, +out: Output, rest: W.Bytes) -> W.R(W.Bytes & Output):
+  Out{written, _, _} = out
+  run_copy_checked(U32.is_ne(offset, 0) && U32.is_le(offset, written) && U32.is_le(n, left), n, offset, out, rest)
+
+def copy_1(+tag: U32, left: U32, out: Output, bs: W.Bytes) -> W.R(W.Bytes & Output):
+  match bs:
+    case Nil{}: W.fail(W.Bytes & Output, "unexpected end of input")
+    case b <> rest: run_copy((((tag >> 2n) .&. 7) + 4 : U32), (b + ((tag .&. 224) << 3n) : U32), left, out, rest)
+
+def copy_2(tag: U32, left: U32, out: Output, bs: W.Bytes) -> W.R(W.Bytes & Output):
+  match bs:
+    case a <> b <> rest: run_copy(((tag >> 2n) + 1 : U32), (a .|. (b << 8n) : U32), left, out, rest)
+    case _: W.fail(W.Bytes & Output, "truncated byte span")
+
+def copy_4(tag: U32, left: U32, out: Output, bs: W.Bytes) -> W.R(W.Bytes & Output):
+  match bs:
+    case a <> b <> c <> d <> rest:
+      run_copy(((tag >> 2n) + 1 : U32), (a .|. (b << 8n) .|. (c << 16n) .|. (d << 24n) : U32), left, out, rest)
+    case _: W.fail(W.Bytes & Output, "truncated little-endian word")
+
+def command(kind: U32, +tag: U32, left: U32, out: Output, bs: W.Bytes) -> W.R(W.Bytes & Output):
   match kind:
     case 0:
       +short = (tag >> 2n : U32)
-      do W.P<Output>:
-        +n : U32 <- length(short, U32.is_ge(short, 60))
-        W.lift(Unit, W.check(U32.is_le(n, left), "Snappy literal exceeds declared output"))
-        bs : W.Bytes <- W.take(n)
-        return literals(bs, out)
-    case +k:
-      Out{written, _, _} = out
-      +n = Bool.pick(U32, U32.is_eq(k, 1), (((tag >> 2n) .&. 7) + 4 : U32), ((tag >> 2n) + 1 : U32))
-      do W.P<Output>:
-        +offset : U32 <- copy_offset(tag, k)
-        W.lift(Unit, W.check(U32.is_ne(offset, 0) && U32.is_le(offset, written) && U32.is_le(n, left), "invalid Snappy copy"))
-        W.lift(Output, copy(n, offset, out))
+      literal_cmd(U32.is_ge(short, 60), short, left, out, bs)
+    case 1: copy_1(tag, left, out, bs)
+    case 2: copy_2(tag, left, out, bs)
+    case _: copy_4(tag, left, out, bs)
 
-@unsafe def commands(bs: W.Bytes, +size: U32, +out: Output) -> W.R(W.Bytes):
+@unsafe def commands_next(r: W.R(W.Bytes & Output), size: U32) -> W.R(W.Bytes):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (rest, next_out) = pair
+      commands(rest, size, next_out)
+
+def finish_block(ok: Bool, rev: W.Bytes) -> W.R(W.Bytes):
+  match ok:
+    case True{}: Done{List.reverse(&2, U32, rev)}
+    case False{}: W.fail(W.Bytes, "truncated Snappy block")
+
+@unsafe def commands(bs: W.Bytes, +size: U32, out: Output) -> W.R(W.Bytes):
   match bs:
     case Nil{}:
       Out{n, _, rev} = out
-      do W.R<W.Bytes>:
-        W.check(U32.is_eq(n, size), "truncated Snappy block")
-        return List.reverse(&2, U32, rev)
+      finish_block(U32.is_eq(n, size), rev)
     case +tag <> tail:
-      Out{n, _, _} = out
-      do W.R<W.Bytes>:
-        +step : W.Step<Output> <- W.step(Output, command(tag, (tag .&. 3 : U32), (size - n : U32), out, tail))
-        commands(W.rest(Output, step), size, W.parsed(Output, step))
+      Out{+n, checkpoints, rev} = out
+      commands_next(command((tag .&. 3 : U32), tag, (size - n : U32), Out{n, checkpoints, rev}, tail), size)
 
 def decode(+expected: U32, bytes: W.Bytes) -> W.R(W.Bytes):
   do W.R<W.Bytes>:

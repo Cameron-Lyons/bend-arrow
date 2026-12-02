@@ -3,31 +3,38 @@ import Base
 def continuation(n: U32) -> U32:
   ((n .&. 63) .|. 128 : U32)
 
-def scalar(+n: U32, ascii: Bool, two: Bool, three: Bool, valid: Bool) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
-  match ascii two three valid:
-    case _ _ _ False{}: Fail{(22, "Invalid Unicode scalar in string")}
-    case True{} _ _ _: Done{[n]}
-    case _ True{} _ _: Done{[((n >> 6n) .|. 192 : U32), continuation(n)]}
-    case _ _ True{} _: Done{[((n >> 12n) .|. 224 : U32), continuation((n >> 6n : U32)), continuation(n)]}
-    case _ _ _ _: Done{[((n >> 18n) .|. 240 : U32), continuation((n >> 12n : U32)), continuation((n >> 6n : U32)), continuation(n)]}
-
 def is_scalar(+n: U32) -> Bool:
   U32.is_le(n, 1114111) && (U32.is_lt(n, 55296) || U32.is_gt(n, 57343))
 
 def valid(s: String) -> Bool:
   match s:
     case SNil{}: True{}
-    case SCon{Chr{n}, tail}: List.all.if(_ => valid(tail), is_scalar(n))
+    case SCon{Chr{n}, tail}: is_scalar(n) && valid(tail)
+
+def push_scalar(+n: U32, acc: List<&2, U32>, ascii: Bool, two: Bool, three: Bool, ok: Bool) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
+  match ascii two three ok:
+    case _ _ _ False{}: Fail{(22, "Invalid Unicode scalar in string")}
+    case True{} _ _ _: Done{n <> acc}
+    case _ True{} _ _: Done{continuation(n) <> ((n >> 6n) .|. 192 : U32) <> acc}
+    case _ _ True{} _:
+      Done{continuation(n) <> continuation((n >> 6n : U32)) <> ((n >> 12n) .|. 224 : U32) <> acc}
+    case _ _ _ _:
+      Done{continuation(n) <> continuation((n >> 6n : U32)) <> continuation((n >> 12n : U32)) <> ((n >> 18n) .|. 240 : U32) <> acc}
+
+def encode_step(+n: U32, acc: List<&2, U32>, ascii: Bool) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
+  match ascii:
+    case True{}: Done{n <> acc}
+    case False{}: push_scalar(n, acc, False{}, U32.is_lt(n, 2048), U32.is_lt(n, 65536), is_scalar(n))
+
+def encode_go(s: String, state: Result<&1, &1, (U32 & String), List<&2, U32>>) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
+  match s state:
+    case _ Fail{err}: Fail{err}
+    case SNil{} Done{acc}: Done{List.reverse(&2, U32, acc)}
+    case SCon{Chr{+n}, tail} Done{acc}:
+      encode_go(tail, encode_step(n, acc, U32.is_lt(n, 128)))
 
 def encode(s: String) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
-  match s:
-    case SNil{}: Done{Nil{}}
-    case SCon{Chr{+n}, tail}:
-      valid = is_scalar(n)
-      do Result<&1, &1, (U32 & String), List<&2, U32>>:
-        bytes : List<&2, U32> <- scalar(n, U32.is_lt(n, 128), U32.is_lt(n, 2048), U32.is_lt(n, 65536), valid)
-        rest : List<&2, U32> <- encode(tail)
-        return List.append(&2, U32, bytes, rest)
+  encode_go(s, Done{Nil{}})
 
 def decode.check(ok: Bool, msg: String) -> Result<&1, &1, (U32 & String), Unit>:
   match ok:

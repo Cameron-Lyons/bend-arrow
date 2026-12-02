@@ -22,23 +22,30 @@ def check(ok: Bool, why: String) -> R(Unit):
     case True{}: Done{Unit{}}
     case False{}: fail(Unit, why)
 
+@unsafe def drop_go(n: U32, bs: Bytes) -> R(Bytes):
+  match n:
+    case 0: Done{bs}
+    case k:
+      match bs:
+        case _ <> rest: drop_go((k - 1 : U32), rest)
+        case Nil{}: fail(Bytes, "offset outside buffer")
+
 def drop(bs: Bytes, n: U32) -> R(Bytes):
-  match bs n:
-    case _ 0: Done{bs}
-    case _ <> rest k: drop(rest, (k - 1 : U32))
-    case _ _: fail(Bytes, "offset outside buffer")
+  drop_go(n, bs)
 
 type Span is Data:
   Split{head: Bytes, tail: Bytes}
 
-def split.go(bs: Bytes, n: U32, rev: Bytes) -> R(Span):
-  match bs n:
-    case _ 0: Done{Split{List.reverse(&2, U32, rev), bs}}
-    case h <> t k: split.go(t, (k - 1 : U32), h <> rev)
-    case _ _: fail(Span, "truncated buffer")
+@unsafe def split.go(n: U32, bs: Bytes, rev: Bytes) -> R(Span):
+  match n:
+    case 0: Done{Split{List.reverse(&2, U32, rev), bs}}
+    case k:
+      match bs:
+        case h <> t: split.go((k - 1 : U32), t, h <> rev)
+        case Nil{}: fail(Span, "truncated buffer")
 
 def split(bs: Bytes, n: U32) -> R(Span):
-  split.go(bs, n, Nil{})
+  split.go(n, bs, Nil{})
 
 def head(s: Span) -> Bytes:
   Split{bs, _} = s
@@ -50,16 +57,41 @@ def tail(s: Span) -> Bytes:
 
 def u32(bs: Bytes) -> R(U32):
   match bs:
-    case a <> b <> c <> d <> _: Done{(a .|. (b << 8n) .|. (c << 16n) .|. (d << 24n) : U32)}
+    case a <> b <> c <> d <> _: Done{A.le32_word(a, b, c, d)}
     case _: fail(U32, "truncated integer")
 
+def word1(bs: Bytes) -> R(U32):
+  match bs:
+    case a <> _: Done{a}
+    case _: fail(U32, "truncated or oversized integer")
+
+def word2(bs: Bytes) -> R(U32):
+  match bs:
+    case a <> b <> _: Done{(a .|. (b << 8n) : U32)}
+    case _: fail(U32, "truncated or oversized integer")
+
+def word8_ok(zero_hi: Bool, lo: U32) -> R(U32):
+  match zero_hi:
+    case True{}: Done{lo}
+    case False{}: fail(U32, "truncated or oversized integer")
+
+def word8_hi(lo: U32, bs: Bytes) -> R(U32):
+  match bs:
+    case e <> f <> g <> h <> _: word8_ok(U32.is_zero((e .|. f .|. g .|. h : U32)), lo)
+    case _: fail(U32, "truncated or oversized integer")
+
+def word8(bs: Bytes) -> R(U32):
+  match bs:
+    case a <> b <> c <> d <> rest: word8_hi(A.le32_word(a, b, c, d), rest)
+    case _: fail(U32, "truncated or oversized integer")
+
 def word(bs: Bytes, size: U32) -> R(U32):
-  match bs size:
-    case a <> _ 1: Done{a}
-    case a <> b <> _ 2: Done{(a .|. (b << 8n) : U32)}
-    case _ 4: u32(bs)
-    case a <> b <> c <> d <> 0 <> 0 <> 0 <> 0 <> _ 8: Done{(a .|. (b << 8n) .|. (c << 16n) .|. (d << 24n) : U32)}
-    case _ _: fail(U32, "truncated or oversized integer")
+  match size:
+    case 1: word1(bs)
+    case 2: word2(bs)
+    case 4: u32(bs)
+    case 8: word8(bs)
+    case _: fail(U32, "truncated or oversized integer")
 
 # FlatBuffers contain random-access offsets. Index metadata once so looking up
 # each field of a wide schema does not rescan all preceding fields.

@@ -41,7 +41,7 @@ def cell(value: T.Cell, kind: ColumnType) -> Bool:
     case T.Double{_, _} Flat{A.Real{64}}: True{}
     case T.Boolean{_} Flat{A.Bit{}}: True{}
     case T.Utf8{text} Flat{A.Utf8Type{}}: UTF8.valid(text)
-    case T.Bytes{bytes} Flat{A.Binary{}}: List.all(~&2, ~U32, ~(b => U32.is_le(b, 255)), bytes)
+    case T.Bytes{bytes} Flat{A.Binary{}}: A.valid_bytes(bytes)
     case _ _: False{}
 
 def row(kinds: List<&2, ColumnType>, values: List<&2, T.Cell>) -> A.Outcome(Unit):

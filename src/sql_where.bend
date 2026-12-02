@@ -249,13 +249,18 @@ def test(pred: Predicate, +row: List<&2, T.Cell>) -> L.Checked(Bool):
         a : Bool <- test(x, row)
         or_next(a, _ => test(y, row))
 
-def filter(rows: List<&2, List<&2, T.Cell>>, +pred: Predicate, +acc: List<&2, List<&2, T.Cell>>) -> L.Checked(List<&2, List<&2, T.Cell>>):
+def keep_row(keep: Bool, row: List<&2, T.Cell>, acc: T.Rows) -> T.Rows:
+  match keep:
+    case True{}: row <> acc
+    case False{}: acc
+
+def filter(rows: T.Rows, +pred: Predicate, acc: T.Rows) -> L.Checked(T.Rows):
   match rows:
     case Nil{}: Done{List.reverse(&2, List<&2, T.Cell>, acc)}
     case +row <> rest:
-      do L.Checked<List<&2, List<&2, T.Cell>>>:
+      do L.Checked<T.Rows>:
         keep : Bool <- test(pred, row)
-        filter(rest, pred, Bool.pick(List<&2, List<&2, T.Cell>>, keep, row <> acc, acc))
+        filter(rest, pred, keep_row(keep, row, acc))
 
 def filter_bound(pred: Predicate, rows: T.Rows) -> L.Checked(T.Rows):
   match pred:

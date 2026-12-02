@@ -70,26 +70,37 @@ def quoted_token(text: String, quote: U32) -> Token:
     case 39: StringLiteral{text}
     case _: Name{text}
 
-def bare_char(+code: U32, +reversed: String, +acc: Tokens, space: Bool, word_char: Bool) -> LexState:
+def bare_delim(is_quote: Bool, code: U32, out: Tokens) -> LexState:
+  match is_quote:
+    case True{}: Quoted{code, "", out}
+    case False{}: Bare{"", Symbol{code} <> out}
+
+def bare_char(+code: U32, reversed: String, acc: Tokens, space: Bool, word_char: Bool) -> LexState:
   match space word_char:
     case True{} _: Bare{"", flush(reversed, acc)}
     case _ True{}: Bare{SCon{Chr{code}, reversed}, acc}
-    case _ _:
-      +out = flush(reversed, acc)
-      Bool.pick(LexState, U32.is_eq(code, 39) || U32.is_eq(code, 34), Quoted{code, "", out}, Bare{"", Symbol{code} <> out})
+    case _ _: bare_delim(U32.is_eq(code, 39) || U32.is_eq(code, 34), code, flush(reversed, acc))
 
 def bare(+code: U32, buf: String, acc: Tokens) -> LexState:
   ident = Char.is_alpha(Chr{code}) || Char.is_digit(Chr{code}) || U32.is_eq(code, 95) || U32.is_ge(code, 128)
   bare_char(code, buf, acc, Char.is_space(Chr{code}), ident)
 
+def quoted_step(closing: Bool, q: U32, code: U32, buf: String, acc: Tokens) -> LexState:
+  match closing:
+    case True{}: AfterQuote{q, buf, acc}
+    case False{}: Quoted{q, SCon{Chr{code}, buf}, acc}
+
+def after_quote_step(doubled: Bool, +q: U32, code: U32, buf: String, acc: Tokens) -> LexState:
+  match doubled:
+    case True{}: Quoted{q, SCon{Chr{q}, buf}, acc}
+    case False{}: bare(code, "", quoted_token(String.reverse(buf), q) <> acc)
+
 # A doubled quote represents one quote inside an identifier or string.
 def advance(state: LexState, +code: U32) -> LexState:
   match state:
     case Bare{buf, acc}: bare(code, buf, acc)
-    case Quoted{+q, +buf, +acc}:
-      Bool.pick(LexState, U32.is_eq(q, code), AfterQuote{q, buf, acc}, Quoted{q, SCon{Chr{code}, buf}, acc})
-    case AfterQuote{+q, +buf, +acc}:
-      Bool.pick(LexState, U32.is_eq(q, code), Quoted{q, SCon{Chr{q}, buf}, acc}, bare(code, "", quoted_token(String.reverse(buf), q) <> acc))
+    case Quoted{+q, buf, acc}: quoted_step(U32.is_eq(q, code), q, code, buf, acc)
+    case AfterQuote{+q, buf, acc}: after_quote_step(U32.is_eq(q, code), q, code, buf, acc)
 
 def finish(state: LexState) -> Checked(Tokens):
   match state:

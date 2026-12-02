@@ -1,5 +1,6 @@
 import Base
 import ./parquet_wire.bend as W
+import ./arrow_layout.bend as A
 import ./table.bend as T
 import ./utf8.bend as UTF8
 import ./parquet_hybrid.bend as Hybrid
@@ -8,7 +9,7 @@ import ./byte_index.bend as B
 import ./parquet_snappy.bend as Snappy
 
 def Rows() -> Data:
-  List<&2, List<&2, T.Cell>>
+  T.Rows
 
 type Leaf is Data:
   Leaf{name: String, physical: U32, annotation: U32, sql: String, optional: Bool}
@@ -144,60 +145,103 @@ def int32(+word: U32, tag: U32) -> W.R(T.Cell):
         return T.Signed{(0 - (word >> 31n) : U32), word}
     case _: Done{T.Signed{(0 - (word >> 31n) : U32), word}}
 
-def real32(word: U32) -> F32:
-  U32{bits} = word
-  F32{bits}
+# Direct per-physical-type tail loops avoid per-cell W.P closure allocation.
+def take_le32(bs: W.Bytes) -> W.R(W.Bytes & U32):
+  match bs:
+    case a <> b <> c <> d <> rest: Done{(rest, A.le32_word(a, b, c, d))}
+    case _: W.fail(W.Bytes & U32, "truncated little-endian word")
 
-def cell(physical: U32, tag: U32) -> W.P(T.Cell):
-  match physical:
-    case 1:
-      do W.P<T.Cell>:
-        lo : U32 <- W.le32
-        W.lift(T.Cell, int32(lo, tag))
-    case 2:
-      do W.P<T.Cell>:
-        +lo : U32 <- W.le32
-        +hi : U32 <- W.le32
-        return Bool.pick(T.Cell, U32.is_eq(tag, 14), T.Unsigned{hi, lo}, T.Signed{hi, lo})
-    case 4:
-      do W.P<T.Cell>:
-        bits : U32 <- W.le32
-        return T.Float{real32(bits)}
-    case 5:
-      do W.P<T.Cell>:
-        lo : U32 <- W.le32
-        hi : U32 <- W.le32
-        return T.Double{hi, lo}
-    case 6:
-      do W.P<T.Cell>:
-        n : U32 <- W.le32
-        b : W.Bytes <- W.take(n)
-        W.lift(T.Cell, binary_value(U32.is_zero(tag), b))
-    case _: W.abort(T.Cell, "unsupported PLAIN physical type")
+def take_i64_hi(unsigned: Bool, lo: U32, bs: W.Bytes) -> W.R(W.Bytes & T.Cell):
+  match unsigned bs:
+    case True{} e <> f <> g <> h <> rest: Done{(rest, T.Unsigned{A.le32_word(e, f, g, h), lo})}
+    case False{} e <> f <> g <> h <> rest: Done{(rest, T.Signed{A.le32_word(e, f, g, h), lo})}
+    case _ _: W.fail(W.Bytes & T.Cell, "truncated little-endian word")
 
-@unsafe def cells(n: U32, +p: U32, +tag: U32, acc: List<&2, T.Cell>) -> W.P(List<&2, T.Cell>):
+def take_i64(unsigned: Bool, bs: W.Bytes) -> W.R(W.Bytes & T.Cell):
+  match bs:
+    case a <> b <> c <> d <> rest: take_i64_hi(unsigned, A.le32_word(a, b, c, d), rest)
+    case _: W.fail(W.Bytes & T.Cell, "truncated little-endian word")
+
+def take_f64_hi(lo: U32, bs: W.Bytes) -> W.R(W.Bytes & T.Cell):
+  match bs:
+    case e <> f <> g <> h <> rest: Done{(rest, T.Double{A.le32_word(e, f, g, h), lo})}
+    case _: W.fail(W.Bytes & T.Cell, "truncated little-endian word")
+
+def take_f64(bs: W.Bytes) -> W.R(W.Bytes & T.Cell):
+  match bs:
+    case a <> b <> c <> d <> rest: take_f64_hi(A.le32_word(a, b, c, d), rest)
+    case _: W.fail(W.Bytes & T.Cell, "truncated little-endian word")
+
+@unsafe def cells_i32(n: U32, +tag: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
   match n:
-    case 0: W.P.pure(List<&2, T.Cell>, acc)
+    case 0: Done{(bs, acc)}
     case k:
-      do W.P<List<&2, T.Cell>>:
-        x : T.Cell <- cell(p, tag)
-        cells((k - 1 : U32), p, tag, x <> acc)
+      do W.R<W.Bytes & List<&2, T.Cell>>:
+        +step : W.Step<U32> <- W.step(U32, take_le32(bs))
+        x : T.Cell <- int32(W.parsed(U32, step), tag)
+        cells_i32((k - 1 : U32), tag, W.rest(U32, step), x <> acc)
+
+@unsafe def cells_i64(n: U32, +unsigned: Bool, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n:
+    case 0: Done{(bs, acc)}
+    case k:
+      do W.R<W.Bytes & List<&2, T.Cell>>:
+        +step : W.Step<T.Cell> <- W.step(T.Cell, take_i64(unsigned, bs))
+        cells_i64((k - 1 : U32), unsigned, W.rest(T.Cell, step), W.parsed(T.Cell, step) <> acc)
+
+@unsafe def cells_f32(n: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n:
+    case 0: Done{(bs, acc)}
+    case k:
+      do W.R<W.Bytes & List<&2, T.Cell>>:
+        +step : W.Step<U32> <- W.step(U32, take_le32(bs))
+        cells_f32((k - 1 : U32), W.rest(U32, step), T.Float{A.float_bits(W.parsed(U32, step))} <> acc)
+
+@unsafe def cells_f64(n: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n:
+    case 0: Done{(bs, acc)}
+    case k:
+      do W.R<W.Bytes & List<&2, T.Cell>>:
+        +step : W.Step<T.Cell> <- W.step(T.Cell, take_f64(bs))
+        cells_f64((k - 1 : U32), W.rest(T.Cell, step), W.parsed(T.Cell, step) <> acc)
+
+@unsafe def cells_bin(n: U32, +utf8: Bool, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n:
+    case 0: Done{(bs, acc)}
+    case k:
+      do W.R<W.Bytes & List<&2, T.Cell>>:
+        +len : W.Step<U32> <- W.step(U32, take_le32(bs))
+        +part : W.Step<W.Bytes> <- W.step(W.Bytes, W.take.go(W.parsed(U32, len), W.rest(U32, len), Nil{}))
+        x : T.Cell <- binary_value(utf8, W.parsed(W.Bytes, part))
+        cells_bin((k - 1 : U32), utf8, W.rest(W.Bytes, part), x <> acc)
+
+def cells_direct(n: U32, p: U32, tag: U32, bs: W.Bytes) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match p:
+    case 1: cells_i32(n, tag, bs, Nil{})
+    case 2: cells_i64(n, U32.is_eq(tag, 14), bs, Nil{})
+    case 4: cells_f32(n, bs, Nil{})
+    case 5: cells_f64(n, bs, Nil{})
+    case 6: cells_bin(n, U32.is_zero(tag), bs, Nil{})
+    case _: W.fail(W.Bytes & List<&2, T.Cell>, "unsupported PLAIN physical type")
+
+def bool_cells_rev(bits: W.Bytes, acc: List<&2, T.Cell>) -> List<&2, T.Cell>:
+  match bits:
+    case Nil{}: acc
+    case v <> t: bool_cells_rev(t, T.Boolean{U32.is_eq(v, 1)} <> acc)
 
 def bool_cells(bits: W.Bytes) -> List<&2, T.Cell>:
-  match bits:
-    case Nil{}: Nil{}
-    case v <> t: T.Boolean{U32.is_eq(v, 1)} <> bool_cells(t)
+  List.reverse(&2, T.Cell, bool_cells_rev(bits, Nil{}))
 
-def required_values(n: U32, p: U32, tag: U32) -> W.P(List<&2, T.Cell>):
+def required_values(n: U32, p: U32, tag: U32, data: W.Bytes) -> W.R(W.Bytes & List<&2, T.Cell>):
   match p:
     case 0:
       +count = n
-      do W.P<List<&2, T.Cell>>:
+      do W.R<W.Bytes & List<&2, T.Cell>>:
         # BOOLEAN PLAIN stores only present values, least significant bit first.
-        bytes : W.Bytes <- W.take(((count >> 3n) + Bool.pick(U32, U32.is_zero((count .&. 7 : U32)), 0, 1) : U32))
-        bits : W.Bytes <- W.lift(W.Bytes, Hybrid.unpack(count, 1, Hybrid.Bits{bytes, 0, 0}, Nil{}))
-        return bool_cells(bits)
-    case k: cells(n, k, tag, Nil{})
+        +part : W.Step<W.Bytes> <- W.step(W.Bytes, W.take.go(((count >> 3n) + Bool.pick(U32, U32.is_zero((count .&. 7 : U32)), 0, 1) : U32), data, Nil{}))
+        bits : W.Bytes <- Hybrid.unpack(count, 1, Hybrid.Bits{W.parsed(W.Bytes, part), 0, 0}, Nil{})
+        return (W.rest(W.Bytes, part), bool_cells(bits))
+    case k: cells_direct(n, k, tag, data)
 
 def complete(-A: Type, pair: W.Bytes & A) -> W.R(A):
   (trailing, x) = pair
@@ -210,19 +254,19 @@ def dictionary_index(reversed: List<&2, T.Cell>, index: Index.Index(T.Cell)) -> 
     case Nil{}: index
     case h <> t: dictionary_index(t, Index.push(T.Cell, h, index))
 
-def get_entry(v: Maybe<&2, T.Cell>) -> W.R(T.Cell):
-  match v:
-    case Some{x}: Done{x}
-    case None{}: W.fail(T.Cell, "dictionary ID outside dictionary")
+def entries_step(found: Maybe<&2, T.Cell>, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
+  match found:
+    case Some{x}: Done{x <> acc}
+    case None{}: W.fail(List<&2, T.Cell>, "dictionary ID outside dictionary")
 
-def entries(ids: W.Bytes, +dict: Index.Index(T.Cell)) -> W.R(List<&2, T.Cell>):
-  match ids:
-    case Nil{}: Done{Nil{}}
-    case id <> rest:
-      do W.R<List<&2, T.Cell>>:
-        x : T.Cell <- get_entry(Index.seek(T.Cell, dict, id))
-        tail : List<&2, T.Cell> <- entries(rest, dict)
-        return x <> tail
+def entries_go(ids: W.Bytes, +dict: Index.Index(T.Cell), state: W.R(List<&2, T.Cell>)) -> W.R(List<&2, T.Cell>):
+  match ids state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{acc}: Done{List.reverse(&2, T.Cell, acc)}
+    case id <> rest Done{acc}: entries_go(rest, dict, entries_step(Index.seek(T.Cell, dict, id), acc))
+
+def entries(ids: W.Bytes, dict: Index.Index(T.Cell)) -> W.R(List<&2, T.Cell>):
+  entries_go(ids, dict, Done{Nil{}})
 
 def dictionary_values(n: U32, dict: Index.Index(T.Cell), bs: W.Bytes) -> W.R(List<&2, T.Cell>):
   match bs:
@@ -328,12 +372,27 @@ type Page is Data:
   Page{header: List<&2, W.Field>, uncompressed: U32, bytes: W.Bytes}
 
 # PageHeader.crc uses the reflected IEEE CRC-32 polynomial 0xEDB88320.
-# Hash the stored bytes before decompressing or separating V2 levels.
-def crc_bit(+v: U32) -> U32:
-  U32.xor((v >> 1n : U32), ((0 - (v .&. 1)) .&. 3988292384 : U32))
+# Dispatch the 16-entry nibble table via 4 bit checks to keep U32 pattern trees tiny.
+def crc_pick(b1: Bool, b0: Bool, v0: U32, v1: U32, v2: U32, v3: U32) -> U32:
+  match b1 b0:
+    case False{} False{}: v0
+    case False{} True{}: v1
+    case True{} False{}: v2
+    case True{} True{}: v3
 
-def crc_nibble(v: U32) -> U32:
-  crc_bit(crc_bit(crc_bit(crc_bit(v))))
+def crc_quad(b3: Bool, b2: Bool, b1: Bool, b0: Bool) -> U32:
+  match b3 b2:
+    case False{} False{}: crc_pick(b1, b0, 0, 498536548, 997073096, 651767980)
+    case False{} True{}: crc_pick(b1, b0, 1994146192, 1802195444, 1303535960, 1342533948)
+    case True{} False{}: crc_pick(b1, b0, 3988292384, 4027552580, 3604390888, 3412177804)
+    case True{} True{}: crc_pick(b1, b0, 2607071920, 2262029012, 2685067896, 3183342108)
+
+def crc_table(+nibble: U32) -> U32:
+  crc_quad(U32.is_ne((nibble .&. 8 : U32), 0), U32.is_ne((nibble .&. 4 : U32), 0),
+    U32.is_ne((nibble .&. 2 : U32), 0), U32.is_ne((nibble .&. 1 : U32), 0))
+
+def crc_nibble(+v: U32) -> U32:
+  U32.xor((v >> 4n : U32), crc_table((v .&. 15 : U32)))
 
 def crc32(bytes: W.Bytes, crc: U32) -> U32:
   match bytes:
@@ -430,14 +489,15 @@ def dictionary(page: Page, leaf: Leaf, codec: U32) -> W.R(Dictionary):
 
 @unsafe def data_page(part: Page, next: W.Bytes, +codec: U32, +leaf: Leaf, +dict: Dictionary, +left: U32, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
   Page{+fs, size, bytes} = part
-  Leaf{_, p, annotation, _, optional} = leaf
+  Leaf{_, _, _, _, optional} = leaf
   do W.R<List<&2, T.Cell>>:
     tag : U32 <- W.number(fs, 1)
     body : Payload <- payload(tag, fs, left, optional, codec, size, bytes)
-    data_values(body, p, annotation, next, codec, leaf, dict, left, acc)
+    data_values(body, next, codec, leaf, dict, left, acc)
 
-@unsafe def data_values(body: Payload, p: U32, tag: U32, next: W.Bytes, codec: U32, leaf: Leaf, +dict: Dictionary, left: U32, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
+@unsafe def data_values(body: Payload, next: W.Bytes, codec: U32, +leaf: Leaf, +dict: Dictionary, left: U32, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
   Payload{n, enc, +defined, data} = body
+  Leaf{_, p, tag, _, _} = leaf
   do W.R<List<&2, T.Cell>>:
     cells : List<&2, T.Cell> <- page_values(enc, present_count(defined), p, tag, dict, data)
     updated : List<&2, T.Cell> <- add_values(defined, cells, acc)
@@ -506,19 +566,22 @@ def read_column(+body: Body, +leaf: Leaf, chunk: W.Value, +n: U32) -> W.R(List<&
     dictionary_offset : U32 <- W.opt_num(md, 11, start)
     read_chunk(Bool.not(W.no_field(md, 11)), dictionary_offset, start, size, body, codec, leaf, n)
 
-def singleton_rows(cells: List<&2, T.Cell>) -> Rows:
+def singleton_rows_go(cells: List<&2, T.Cell>, acc: Rows) -> Rows:
   match cells:
-    case Nil{}: Nil{}
-    case c <> tail: (c <> Nil{}) <> singleton_rows(tail)
+    case Nil{}: List.reverse(&2, List<&2, T.Cell>, acc)
+    case c <> tail: singleton_rows_go(tail, [c] <> acc)
+
+def singleton_rows(cells: List<&2, T.Cell>) -> Rows:
+  singleton_rows_go(cells, Nil{})
+
+def prepend_cells_go(cells: List<&2, T.Cell>, rows: Rows, acc: Rows) -> W.R(Rows):
+  match cells rows:
+    case Nil{} Nil{}: Done{List.reverse(&2, List<&2, T.Cell>, acc)}
+    case c <> cs row <> rest: prepend_cells_go(cs, rest, (c <> row) <> acc)
+    case _ _: W.fail(Rows, "column lengths differ")
 
 def prepend_cells(cells: List<&2, T.Cell>, rows: Rows) -> W.R(Rows):
-  match cells rows:
-    case Nil{} Nil{}: Done{Nil{}}
-    case c <> cs row <> rest:
-      do W.R<Rows>:
-        tail : Rows <- prepend_cells(cs, rest)
-        return (c <> row) <> tail
-    case _ _: W.fail(Rows, "column lengths differ")
+  prepend_cells_go(cells, rows, Nil{})
 
 def group_rows(leaves: List<&2, Leaf>, chunks: List<&2, W.Value>, +body: Body, +n: U32) -> W.R(Rows):
   match leaves chunks:

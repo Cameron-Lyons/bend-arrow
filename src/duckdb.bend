@@ -56,13 +56,16 @@ def open_path(+path: String, opened: F.Outcome(File)) -> IO(F.Outcome(Connection
         r : F.Outcome(Store.Snapshot) <- Store.load(path)
         open_snapshot(path, r)
 
-def open(path: String) -> IO(F.Outcome(Connection)):
-  match path:
-    case ":memory:": memory()
-    case +p:
+def open_kind(is_mem: Bool, +path: String) -> IO(F.Outcome(Connection)):
+  match is_mem:
+    case True{}: memory()
+    case False{}:
       do IO<F.Outcome(Connection)>:
-        f : F.Outcome(File) <- File.open(p, "a")
-        open_path(p, f)
+        f : F.Outcome(File) <- File.open(path, "a")
+        open_path(path, f)
+
+def open(+path: String) -> IO(F.Outcome(Connection)):
+  open_kind(String.eq(path, ":memory:"), path)
 
 def apply_snapshot(path: String, local: C.Entries, r: F.Outcome(Store.Snapshot)) -> F.Outcome(Session):
   match r:
@@ -78,7 +81,9 @@ def refresh(s: Session) -> IO(F.Outcome(Session)):
     case state: IO.pure(F.Outcome(Session), Done{state})
 
 def file_table(bytes: F.Outcome(F.Bytes)) -> F.Outcome(T.Table):
-  Result.bind(&1, &1, U32 & String, F.Bytes, T.Table, bytes, x => Parquet.decode(x))
+  match bytes:
+    case Fail{err}: Fail{err}
+    case Done{bs}: Parquet.decode(bs)
 
 def query_file(+path: String, tokens: Lexer.Tokens, tables: C.Entries) -> IO(F.Outcome(T.Table)):
   do IO<F.Outcome(T.Table)>:
@@ -129,13 +134,16 @@ def stored(c: C.Catalog) -> C.Entries:
   C.Catalog{entries, _} = c
   entries
 
-def committed(status: Store.Commit, +path: String, +rev: U32, +next: C.Catalog, +before: C.Catalog, +explicit: Bool) -> Step:
+def unwritten_session(explicit: Bool, path: String, rev: U32, next: C.Catalog, before: C.Catalog) -> Session:
+  match explicit:
+    case True{}: Session{Some{path}, rev, next, Some{Transaction{before, True{}}}}
+    case False{}: Session{Some{path}, rev, before, None{}}
+
+def committed(status: Store.Commit, path: String, rev: U32, next: C.Catalog, before: C.Catalog, explicit: Bool) -> Step:
   match status:
     case Store.Saved{}: success(Session{Some{path}, U32.inc(rev), next, None{}})
     case Store.Conflict{}: Step{Session{Some{path}, rev, before, None{}}, Fail{(11, "transaction conflict: the database changed")}}
-    case Store.Unwritten{err}:
-      original = Bool.pick(Session, explicit, Session{Some{path}, rev, next, Some{Transaction{before, True{}}}}, Session{Some{path}, rev, before, None{}})
-      Step{original, Fail{err}}
+    case Store.Unwritten{err}: Step{unwritten_session(explicit, path, rev, next, before), Fail{err}}
     case Store.Uncertain{id, why}:
       state : Session = Session{Some{path}, rev, next, Some{AwaitingCommit{before, id, explicit}}}
       Step{state, Fail{(115, "commit outcome is unknown; retry COMMIT on this connection: " ++ why)}}
@@ -153,18 +161,30 @@ def begin(+s: Session) -> IO(Step):
     case Session{p, r, +c, None{}}: done(Session{p, r, c, Some{Transaction{c, False{}}}})
     case state: failed(state, "transaction already active")
 
+def finish_awaiting(save: Bool, p: Maybe<&2, String>, +rev: U32, +current: C.Catalog, +before: C.Catalog, +id: Store.Id, +explicit: Bool) -> IO(Step):
+  match save:
+    case False{}: IO.pure(Step, Step{Session{p, rev, current, Some{AwaitingCommit{before, id, explicit}}}, awaiting(Unit)})
+    case True{}:
+      match p:
+        case None{}: IO.pure(Step, Step{Session{None{}, rev, current, Some{AwaitingCommit{before, id, explicit}}}, awaiting(Unit)})
+        case Some{+path}:
+          do IO<Step>:
+            r : Store.Commit <- Store.resume(id, path, rev, stored(current))
+            return committed(r, path, rev, current, before, explicit)
+
+def finish_tx(tx: Maybe<&2, Transaction>, p: Maybe<&2, String>, rev: U32, current: C.Catalog, save: Bool) -> IO(Step):
+  match tx:
+    case None{}: failed(Session{p, rev, current, None{}}, "no active transaction")
+    case Some{Transaction{before, dirty}}:
+      match save:
+        case False{}: done(Session{p, rev, before, None{}})
+        case True{}: persist(p, rev, current, before, True{}, dirty)
+    case Some{AwaitingCommit{before, id, explicit}}:
+      finish_awaiting(save, p, rev, current, before, id, explicit)
+
 def finish(s: Session, save: Bool) -> IO(Step):
-  match s save:
-    case Session{p, rev, _, Some{Transaction{before, _}}} False{}:
-      done(Session{p, rev, before, None{}})
-    case Session{p, rev, current, Some{Transaction{before, dirty}}} True{}:
-      persist(p, rev, current, before, True{}, dirty)
-    case Session{Some{+p}, +rev, +current, Some{AwaitingCommit{before, id, explicit}}} True{}:
-      do IO<Step>:
-        r : Store.Commit <- Store.resume(id, p, rev, stored(current))
-        return committed(r, p, rev, current, before, explicit)
-    case Session{_, _, _, Some{AwaitingCommit{_, _, _}}} _: IO.pure(Step, Step{s, awaiting(Unit)})
-    case state _: failed(state, "no active transaction")
+  Session{p, rev, current, tx} = s
+  finish_tx(tx, p, rev, current, save)
 
 def edited_result(e: F.Outcome(C.Edit), +s: Session) -> IO(Step):
   match e:
@@ -176,9 +196,6 @@ def edited_result(e: F.Outcome(C.Edit), +s: Session) -> IO(Step):
         case Session{p, r, c, None{}}: persist(p, r, next, c, False{}, dirty)
         case state: IO.pure(Step, Step{state, awaiting(Unit)})
 
-def edited(s: Session, e: F.Outcome(C.Edit)) -> IO(Step):
-  edited_result(e, s)
-
 def catalog(s: Session) -> C.Catalog:
   Session{_, _, c, _} = s
   c
@@ -186,27 +203,54 @@ def catalog(s: Session) -> C.Catalog:
 def file_command(r: F.Outcome(T.Table), tokens: Lexer.Tokens, +s: Session, path: String) -> IO(Step):
   match r:
     case Fail{err}: IO.pure(Step, Step{s, Fail{err}})
-    case Done{t}: edited(s, C.execute(tokens, catalog(s), [SQL.Entry{path, t}]))
+    case Done{t}: edited_result(C.execute(tokens, catalog(s), [SQL.Entry{path, t}]), s)
 
 def execute_source(src: Maybe<&2, String>, tokens: Lexer.Tokens, +s: Session) -> IO(Step):
   match src:
-    case None{}: edited(s, C.execute(tokens, catalog(s), Nil{}))
+    case None{}: edited_result(C.execute(tokens, catalog(s), Nil{}), s)
     case Some{+path}:
       do IO<Step>:
         bytes : F.Outcome(F.Bytes) <- F.read(path)
         file_command(file_table(bytes), tokens, s, path)
 
-def run_command(ts: Lexer.Tokens, +s: Session) -> IO(Step):
+def single_keyword(ts: Lexer.Tokens) -> Maybe<&2, String>:
   match ts:
-    case Lexer.Keyword{"BEGIN"} <> Nil{}: begin(s)
-    case Lexer.Keyword{"ROLLBACK"} <> Nil{}: finish(s, False{})
-    case +tokens: execute_source(SQL.file_path(tokens), tokens, s)
+    case Lexer.Keyword{kw} <> Nil{}: Some{kw}
+    case _: None{}
 
-def command(ts: Lexer.Tokens, +s: Session) -> IO(Step):
-  match ts s:
-    case Lexer.Keyword{"COMMIT"} <> Nil{} _: finish(s, True{})
-    case _ Session{_, _, _, Some{AwaitingCommit{_, _, _}}}: IO.pure(Step, Step{s, awaiting(Unit)})
-    case tokens _: run_command(tokens, s)
+def run_rollback(is_rb: Bool, +tokens: Lexer.Tokens, s: Session) -> IO(Step):
+  match is_rb:
+    case True{}: finish(s, False{})
+    case False{}: execute_source(SQL.file_path(tokens), tokens, s)
+
+def run_begin(is_begin: Bool, kw: String, tokens: Lexer.Tokens, s: Session) -> IO(Step):
+  match is_begin:
+    case True{}: begin(s)
+    case False{}: run_rollback(String.eq(kw, "ROLLBACK"), tokens, s)
+
+def run_command(kw: Maybe<&2, String>, +tokens: Lexer.Tokens, s: Session) -> IO(Step):
+  match kw:
+    case Some{+k}: run_begin(String.eq(k, "BEGIN"), k, tokens, s)
+    case None{}: execute_source(SQL.file_path(tokens), tokens, s)
+
+def command_non_commit(kw: Maybe<&2, String>, tokens: Lexer.Tokens, +s: Session) -> IO(Step):
+  match s:
+    case Session{_, _, _, Some{AwaitingCommit{_, _, _}}}: IO.pure(Step, Step{s, awaiting(Unit)})
+    case state: run_command(kw, tokens, state)
+
+def command_check(is_commit: Bool, kw: Maybe<&2, String>, tokens: Lexer.Tokens, s: Session) -> IO(Step):
+  match is_commit:
+    case True{}: finish(s, True{})
+    case False{}: command_non_commit(kw, tokens, s)
+
+def is_commit_kw(kw: Maybe<&2, String>) -> Bool:
+  match kw:
+    case Some{k}: String.eq(k, "COMMIT")
+    case None{}: False{}
+
+def command(+ts: Lexer.Tokens, s: Session) -> IO(Step):
+  +kw = single_keyword(ts)
+  command_check(is_commit_kw(kw), kw, ts, s)
 
 def on_refresh(r: F.Outcome(Session), original: Session, action: Session -> IO(Step)) -> IO(Step):
   match r:
@@ -220,11 +264,14 @@ def fresh_action(+s: Session, action: Session -> IO(Step)) -> IO(Step):
     r : F.Outcome(Session) <- refresh(s)
     on_refresh(r, s, action)
 
-def statements(tokens: Lexer.Tokens, acc: Lexer.Tokens) -> List<&2, Lexer.Tokens>:
+def statements_go(tokens: Lexer.Tokens, acc: Lexer.Tokens, groups: List<&2, Lexer.Tokens>) -> List<&2, Lexer.Tokens>:
   match tokens:
-    case Nil{}: [List.reverse(&2, Lexer.Token, acc)]
-    case Lexer.Symbol{59} <> t: List.reverse(&2, Lexer.Token, acc) <> statements(t, Nil{})
-    case h <> t: statements(t, h <> acc)
+    case Nil{}: List.reverse(&2, Lexer.Tokens, List.reverse(&2, Lexer.Token, acc) <> groups)
+    case Lexer.Symbol{59} <> t: statements_go(t, Nil{}, List.reverse(&2, Lexer.Token, acc) <> groups)
+    case h <> t: statements_go(t, h <> acc, groups)
+
+def statements(tokens: Lexer.Tokens, acc: Lexer.Tokens) -> List<&2, Lexer.Tokens>:
+  statements_go(tokens, acc, Nil{})
 
 def commands(ts: List<&2, Lexer.Tokens>, state: Step) -> IO(Step):
   match ts state:
@@ -251,7 +298,7 @@ def imported_table(name: String, +table: T.Table, c: C.Catalog) -> F.Outcome(C.C
     return next
 
 def imported(name: String, table: T.Table, +s: Session) -> IO(Step):
-  edited(s, C.modified(imported_table(name, table, catalog(s)), False{}))
+  edited_result(C.modified(imported_table(name, table, catalog(s)), False{}), s)
 
 def put_back(slot: Chan(Session), step: Step) -> IO(F.Outcome(Unit)):
   Step{s, r} = step

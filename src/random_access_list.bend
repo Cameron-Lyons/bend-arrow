@@ -23,24 +23,50 @@ def push(-A: Data, x: A, blocks: Index(A)) -> Index(A):
       merge(A, x, n, l, m, r, tail, U32.is_eq(n, m))
     case rest: Block{1, Tip{x}} <> rest
 
-def choose(-A: Data, first: Bool, left: Unit -> Maybe<&2, A>, right: Unit -> Maybe<&2, A>) -> Maybe<&2, A>:
-  match first:
-    case True{}: left(Unit{})
-    case False{}: right(Unit{})
+type SeekTree<-A: Data> is Data:
+  TreeFound{v: A}
+  TreeMissing{}
+  TreeStep{t: Tree<A>, size: U32, i: U32}
 
-def in_tree(-A: Data, t: Tree<A>, size: U32, i: U32) -> Maybe<&2, A>:
+def pick_branch(-A: Data, go_left: Bool, l: Tree<A>, r: Tree<A>, +half: U32, +k: U32) -> SeekTree<A>:
+  match go_left:
+    case True{}: TreeStep{l, half, (k - 1 : U32)}
+    case False{}: TreeStep{r, half, (k - 1 - half : U32)}
+
+def step_tree(-A: Data, t: Tree<A>, size: U32, i: U32) -> SeekTree<A>:
   match t i:
-    case Tip{v} 0: Some{v}
-    case Tip{_} _: None{}
-    case Branch{v, _, _} 0: Some{v}
+    case Tip{v} 0: TreeFound{v}
+    case Tip{_} _: TreeMissing{}
+    case Branch{v, _, _} 0: TreeFound{v}
     case Branch{_, l, r} +k:
       +half = (size >> 1n : U32)
-      choose(A, U32.is_le(k, half),
-        _ => in_tree(A, l, half, (k - 1 : U32)),
-        _ => in_tree(A, r, half, (k - 1 - half : U32)))
+      pick_branch(A, U32.is_le(k, half), l, r, half, k)
 
-def seek(-A: Data, blocks: Index(A), +i: U32) -> Maybe<&2, A>:
-  match blocks:
-    case Nil{}: None{}
-    case Block{+n, t} <> tail:
-      choose(A, U32.is_lt(i, n), _ => in_tree(A, t, n, i), _ => seek(A, tail, (i - n : U32)))
+def in_tree_go(-A: Data, fuel: Nat, st: SeekTree<A>) -> Maybe<&2, A>:
+  match fuel st:
+    case _ TreeFound{v}: Some{v}
+    case _ TreeMissing{}: None{}
+    case 0n _: None{}
+    case 1n+f TreeStep{t, size, i}: in_tree_go(A, f, step_tree(A, t, size, i))
+
+def in_tree(-A: Data, t: Tree<A>, size: U32, i: U32) -> Maybe<&2, A>:
+  in_tree_go(A, 32n, TreeStep{t, size, i})
+
+type SeekBlock<-A: Data> is Data:
+  BlockDone{res: Maybe<&2, A>}
+  BlockNext{i: U32}
+
+def check_block(-A: Data, inside: Bool, t: Tree<A>, +n: U32, +i: U32) -> SeekBlock<A>:
+  match inside:
+    case True{}: BlockDone{in_tree(A, t, n, i)}
+    case False{}: BlockNext{(i - n : U32)}
+
+def seek_go(-A: Data, blocks: Index(A), st: SeekBlock<A>) -> Maybe<&2, A>:
+  match blocks st:
+    case _ BlockDone{res}: res
+    case Nil{} BlockNext{_}: None{}
+    case Block{+n, t} <> tail BlockNext{+i}:
+      seek_go(A, tail, check_block(A, U32.is_lt(i, n), t, n, i))
+
+def seek(-A: Data, blocks: Index(A), i: U32) -> Maybe<&2, A>:
+  seek_go(A, blocks, BlockNext{i})

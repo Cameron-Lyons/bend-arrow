@@ -16,58 +16,102 @@ def visible(c: Catalog) -> Entries:
   Catalog{stored, temp} = c
   List.append(&2, SQL.Entry, temp, stored)
 
-def same(x: String, y: String) -> Bool:
-  String.eq(String.to_upper(x), String.to_upper(y))
-
-def contains(xs: Entries, +name: String) -> Bool:
+def contains_upper(xs: Entries, +upper: String) -> Bool:
   match xs:
     case Nil{}: False{}
-    case SQL.Entry{key, _} <> t: same(key, name) || contains(t, name)
+    case SQL.Entry{key, _} <> t: String.eq(String.to_upper(key), upper) || contains_upper(t, upper)
+
+def contains(xs: Entries, name: String) -> Bool:
+  contains_upper(xs, String.to_upper(name))
+
+def add_valid(valid: Bool, stored: Entries, local: Entries, name: String, table: T.Table, temp: Bool) -> L.Checked(Catalog):
+  match valid:
+    case False{}: L.error(Catalog, "table already exists or name is empty")
+    case True{}:
+      match temp:
+        case True{}: Done{Catalog{stored, SQL.Entry{name, table} <> local}}
+        case False{}: Done{Catalog{SQL.Entry{name, table} <> stored, local}}
 
 def add(c: Catalog, +name: String, table: T.Table, temp: Bool) -> L.Checked(Catalog):
   Catalog{+stored, +local} = c
-  +entry : SQL.Entry = SQL.Entry{name, table}
-  valid = Bool.not(String.is_empty(name) || contains(stored, name) || contains(local, name))
-  next = Bool.pick(Catalog, temp, Catalog{stored, entry <> local}, Catalog{entry <> stored, local})
-  P.expect(Catalog, valid, next, "table already exists or name is empty")
+  +upper = String.to_upper(name)
+  valid = Bool.not(String.is_empty(name) || contains_upper(stored, upper) || contains_upper(local, upper))
+  add_valid(valid, stored, local, name, table, temp)
+
+def sql_type_bool(is_bool: Bool) -> L.Checked(String):
+  match is_bool:
+    case True{}: Done{"BOOLEAN"}
+    case False{}: L.error(String, "unsupported CREATE TABLE column type")
+
+def sql_type_varchar(is_v: Bool, upper: String) -> L.Checked(String):
+  match is_v:
+    case True{}: Done{"VARCHAR"}
+    case False{}: sql_type_bool(String.eq(upper, "BOOLEAN"))
+
+def sql_type_bigint(is_b: Bool, +upper: String) -> L.Checked(String):
+  match is_b:
+    case True{}: Done{"BIGINT"}
+    case False{}: sql_type_varchar(String.eq(upper, "VARCHAR"), upper)
+
+def sql_type_int(is_i: Bool, +upper: String) -> L.Checked(String):
+  match is_i:
+    case True{}: Done{"INTEGER"}
+    case False{}: sql_type_bigint(String.eq(upper, "BIGINT"), upper)
 
 def sql_type(+upper: String) -> L.Checked(String):
-  match upper:
-    case "INT": Done{"INTEGER"}
-    case "INTEGER": Done{"INTEGER"}
-    case "BIGINT": Done{"BIGINT"}
-    case "VARCHAR": Done{"VARCHAR"}
-    case "BOOLEAN": Done{"BOOLEAN"}
-    case _: L.error(String, "unsupported CREATE TABLE column type")
+  sql_type_int(String.eq(upper, "INT") || String.eq(upper, "INTEGER"), upper)
 
-def unique(cols: List<&2, T.Column>, +name: String) -> Bool:
+def unique_upper(cols: List<&2, T.Column>, +upper: String) -> Bool:
   match cols:
     case Nil{}: True{}
-    case T.Column{n, _} <> t: Bool.not(same(name, n)) && unique(t, name)
+    case T.Column{n, _} <> t: Bool.not(String.eq(upper, String.to_upper(n))) && unique_upper(t, upper)
 
-def definitions(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
-  match tokens:
-    case L.Name{name} <> L.Name{t} <> L.Symbol{41} <> Nil{}:
+def unique(cols: List<&2, T.Column>, name: String) -> Bool:
+  unique_upper(cols, String.to_upper(name))
+
+@unsafe def def_after_type(sep: L.Tokens, +name: String, t: String) -> L.Checked(List<&2, T.Column>):
+  match sep:
+    case L.Symbol{41} <> Nil{}:
       do L.Checked<List<&2, T.Column>>:
         kind : String <- sql_type(String.to_upper(t))
         return [T.Column{name, kind}]
-    case L.Name{+name} <> L.Name{t} <> L.Symbol{44} <> tail:
+    case L.Symbol{44} <> tail:
       do L.Checked<List<&2, T.Column>>:
         kind : String <- sql_type(String.to_upper(t))
         +rest : List<&2, T.Column> <- definitions(tail)
         P.expect(List<&2, T.Column>, unique(rest, name), T.Column{name, kind} <> rest, "duplicate column")
     case _: L.error(List<&2, T.Column>, "expected column name and type")
 
-def create(tokens: L.Tokens, +catalog: Catalog, temp: Bool, external: Entries) -> L.Checked(Catalog):
+@unsafe def def_type(name: String, rest: L.Tokens) -> L.Checked(List<&2, T.Column>):
+  match rest:
+    case L.Name{t} <> after: def_after_type(after, name, t)
+    case _: L.error(List<&2, T.Column>, "expected column name and type")
+
+@unsafe def definitions(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
   match tokens:
-    case L.Name{name} <> L.Symbol{40} <> tail:
-      do L.Checked<Catalog>:
-        cols : List<&2, T.Column> <- definitions(tail)
-        add(catalog, name, T.Table{cols, Nil{}}, temp)
-    case L.Name{name} <> L.Keyword{"AS"} <> tail:
+    case L.Name{name} <> rest: def_type(name, rest)
+    case _: L.error(List<&2, T.Column>, "expected column name and type")
+
+def create_as(is_as: Bool, name: String, tail: L.Tokens, +catalog: Catalog, temp: Bool, external: Entries) -> L.Checked(Catalog):
+  match is_as:
+    case False{}: L.error(Catalog, "expected CREATE TABLE name (...) or AS SELECT")
+    case True{}:
       do L.Checked<Catalog>:
         table : T.Table <- SQL.query_tokens(tail, List.append(&2, SQL.Entry, external, visible(catalog)))
         add(catalog, name, table, temp)
+
+def create_body(rest: L.Tokens, name: String, catalog: Catalog, temp: Bool, external: Entries) -> L.Checked(Catalog):
+  match rest:
+    case L.Symbol{40} <> tail:
+      do L.Checked<Catalog>:
+        cols : List<&2, T.Column> <- definitions(tail)
+        add(catalog, name, T.Table{cols, Nil{}}, temp)
+    case L.Keyword{kw} <> tail: create_as(String.eq(kw, "AS"), name, tail, catalog, temp, external)
+    case _: L.error(Catalog, "expected CREATE TABLE name (...) or AS SELECT")
+
+def create(tokens: L.Tokens, catalog: Catalog, temp: Bool, external: Entries) -> L.Checked(Catalog):
+  match tokens:
+    case L.Name{name} <> rest: create_body(rest, name, catalog, temp, external)
     case _: L.error(Catalog, "expected CREATE TABLE name (...) or AS SELECT")
 
 def compatible(cols: List<&2, T.Column>, row: V.Literals) -> Bool:
@@ -81,9 +125,19 @@ def valid_rows(rows: V.Rows, +cols: List<&2, T.Column>) -> Bool:
     case Nil{}: True{}
     case row <> t: compatible(cols, row) && valid_rows(t, cols)
 
+def append_rows(added: T.Rows, rows: T.Rows) -> T.Rows:
+  match added:
+    case Nil{}: rows
+    case extra: List.reverse.go(&2, List<&2, T.Cell>, List.reverse(&2, List<&2, T.Cell>, rows), extra)
+
+def insert_rows_checked(ok: Bool, cols: List<&2, T.Column>, rows: T.Rows, values: V.Rows) -> L.Checked(T.Table):
+  match ok:
+    case False{}: L.error(T.Table, "VALUES row disagrees with table schema")
+    case True{}: Done{T.Table{cols, append_rows(V.table_rows(values), rows)}}
+
 def insert_rows(table: T.Table, +values: V.Rows) -> L.Checked(T.Table):
   T.Table{+cols, rows} = table
-  P.expect(T.Table, valid_rows(values, cols), T.Table{cols, List.append(&2, List<&2, T.Cell>, rows, V.table_rows(values))}, "VALUES row disagrees with table schema")
+  insert_rows_checked(valid_rows(values, cols), cols, rows, values)
 
 # A SELECT supplies one schema for every row, including an empty result.
 def compatible_columns(target: List<&2, T.Column>, source: List<&2, T.Column>) -> Bool:
@@ -97,11 +151,6 @@ type Change is Data:
   AddSelection{source: T.Table}
   Drop{}
   ModifyRows{operation: M.Operation, condition: Maybe<&2, L.Tokens>}
-
-def append_rows(added: T.Rows, rows: T.Rows) -> T.Rows:
-  match added:
-    case Nil{}: rows
-    case extra: List.append(&2, List<&2, T.Cell>, rows, extra)
 
 type Changed is Data:
   Missing{}
@@ -134,19 +183,22 @@ def prepend(entry: SQL.Entry, change: Changed) -> Changed:
     case Missing{}: Missing{}
     case Changed{entries, dirty}: Changed{entry <> entries, dirty}
 
-def change_entry(found: Bool, +key: String, +table: T.Table, +tail: Entries, change: Change, more: Change -> L.Checked(Changed)) -> L.Checked(Changed):
+@unsafe def change_entry(found: Bool, key: String, table: T.Table, tail: Entries, upper: String, change: Change) -> L.Checked(Changed):
   match found:
     case True{}: change_table(change, key, table, tail)
     case False{}:
       do L.Checked<Changed>:
-        result : Changed <- more(change)
+        result : Changed <- change_entries_upper(tail, upper, change)
         return prepend(SQL.Entry{key, table}, result)
 
-def change_entries(xs: Entries, +name: String, change: Change) -> L.Checked(Changed):
+@unsafe def change_entries_upper(xs: Entries, +upper: String, change: Change) -> L.Checked(Changed):
   match xs:
     case Nil{}: Done{Missing{}}
-    case SQL.Entry{+key, table} <> +tail:
-      change_entry(same(key, name), key, table, tail, change, op => change_entries(tail, name, op))
+    case SQL.Entry{+key, table} <> tail:
+      change_entry(String.eq(String.to_upper(key), upper), key, table, tail, upper, change)
+
+def change_entries(xs: Entries, name: String, change: Change) -> L.Checked(Changed):
+  change_entries_upper(xs, String.to_upper(name), change)
 
 # Track persistent changes separately from connection-local changes.
 type Edit is Data:
@@ -163,59 +215,195 @@ def stored_change(result: Changed, original: Catalog, local: Entries, optional: 
     case Missing{} True{}: Done{Edit{original, False{}}}
     case Missing{} False{}: L.error(Edit, "unknown table")
 
-def local_change(result: Changed, c: Catalog, name: String, change: Change, optional: Bool) -> L.Checked(Edit):
+def local_change(result: Changed, c: Catalog, upper: String, change: Change, optional: Bool) -> L.Checked(Edit):
   match result c:
     case Changed{entries, _} Catalog{stored, _}: Done{Edit{Catalog{stored, entries}, False{}}}
     case Missing{} Catalog{+stored, +local}:
       do L.Checked<Edit>:
-        result : Changed <- change_entries(stored, name, change)
+        result : Changed <- change_entries_upper(stored, upper, change)
         stored_change(result, Catalog{stored, local}, local, optional)
 
-def alter(c: Catalog, +name: String, +change: Change, optional: Bool) -> L.Checked(Edit):
+def alter(c: Catalog, name: String, +change: Change, optional: Bool) -> L.Checked(Edit):
   Catalog{stored, +local} = c
+  +upper = String.to_upper(name)
   do L.Checked<Edit>:
-    result : Changed <- change_entries(local, name, change)
-    local_change(result, Catalog{stored, local}, name, change, optional)
+    result : Changed <- change_entries_upper(local, upper, change)
+    local_change(result, Catalog{stored, local}, upper, change, optional)
 
-def insert(c: Catalog, name: String, +tokens: L.Tokens) -> L.Checked(Edit):
+def insert(c: Catalog, name: String, tokens: L.Tokens) -> L.Checked(Edit):
   do L.Checked<Edit>:
-    rows : V.Rows <- V.parse_rows(List.length(&2, L.Token, tokens), tokens)
+    rows : V.Rows <- V.parse_rows(tokens)
     alter(c, name, AddValues{rows}, False{})
+
+def drop_exists(is_exists: Bool, tail: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match is_exists:
+    case False{}: L.error(Edit, "expected DROP TABLE [IF EXISTS] name")
+    case True{}:
+      match tail:
+        case L.Name{name} <> Nil{}: alter(c, name, Drop{}, True{})
+        case _: L.error(Edit, "expected DROP TABLE [IF EXISTS] name")
+
+def drop_if(is_if: Bool, tail: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match is_if:
+    case False{}: L.error(Edit, "expected DROP TABLE [IF EXISTS] name")
+    case True{}:
+      match tail:
+        case Nil{}: alter(c, "IF", Drop{}, False{})
+        case L.Keyword{kw} <> rest: drop_exists(String.eq(kw, "EXISTS"), rest, c)
+        case _: L.error(Edit, "expected DROP TABLE [IF EXISTS] name")
 
 def drop_table(tokens: L.Tokens, c: Catalog) -> L.Checked(Edit):
   match tokens:
     case L.Name{name} <> Nil{}: alter(c, name, Drop{}, False{})
-    case L.Keyword{"IF"} <> Nil{}: alter(c, "IF", Drop{}, False{})
-    case L.Keyword{"IF"} <> L.Keyword{"EXISTS"} <> L.Name{name} <> Nil{}: alter(c, name, Drop{}, True{})
+    case L.Keyword{kw} <> tail: drop_if(String.eq(kw, "IF"), tail, c)
     case _: L.error(Edit, "expected DROP TABLE [IF EXISTS] name")
+
+def delete_where(is_where: Bool, name: String, ts: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match is_where:
+    case True{}: alter(c, name, ModifyRows{M.Delete{}, Some{ts}}, False{})
+    case False{}: L.error(Edit, "expected DELETE FROM name [WHERE condition]")
+
+def delete_tail(rest: L.Tokens, name: String, c: Catalog) -> L.Checked(Edit):
+  match rest:
+    case Nil{}: alter(c, name, ModifyRows{M.Delete{}, None{}}, False{})
+    case L.Keyword{kw} <> ts: delete_where(String.eq(kw, "WHERE"), name, ts, c)
+    case _: L.error(Edit, "expected DELETE FROM name [WHERE condition]")
 
 def delete_rows(tokens: L.Tokens, c: Catalog) -> L.Checked(Edit):
   match tokens:
-    case L.Name{name} <> Nil{}: alter(c, name, ModifyRows{M.Delete{}, None{}}, False{})
-    case L.Name{name} <> L.Keyword{"WHERE"} <> ts: alter(c, name, ModifyRows{M.Delete{}, Some{ts}}, False{})
+    case L.Name{name} <> rest: delete_tail(rest, name, c)
     case _: L.error(Edit, "expected DELETE FROM name [WHERE condition]")
+
+def condition_of(has_where: Bool, ts: L.Tokens) -> Maybe<&2, L.Tokens>:
+  match has_where:
+    case True{}: Some{ts}
+    case False{}: None{}
 
 def update_rows(body: P.Split, name: String, c: Catalog) -> L.Checked(Edit):
   P.BeforeAfter{assignments, has_where, ts} = body
   op : M.Operation = M.Update{P.segments(assignments, Nil{}, Nil{})}
-  condition = Bool.pick(Maybe<&2, L.Tokens>, has_where, Some{ts}, None{})
-  alter(c, name, ModifyRows{op, condition}, False{})
+  alter(c, name, ModifyRows{op, condition_of(has_where, ts)}, False{})
 
-def execute(tokens: L.Tokens, +c: Catalog, external: Entries) -> L.Checked(Edit):
+def bad_statement() -> L.Checked(Edit):
+  L.error(Edit, "unsupported SQL statement")
+
+def exec_create_temp_table(is_table: Bool, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match is_table:
+    case True{}: modified(create(tail, c, True{}, external), False{})
+    case False{}: bad_statement()
+
+def exec_create_temp(is_temp: Bool, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match is_temp:
+    case False{}: bad_statement()
+    case True{}:
+      match tail:
+        case L.Keyword{kw} <> rest: exec_create_temp_table(String.eq(kw, "TABLE"), rest, c, external)
+        case _: bad_statement()
+
+def exec_create_kw(is_table: Bool, +kw: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match is_table:
+    case True{}: modified(create(tail, c, False{}, external), True{})
+    case False{}: exec_create_temp(String.eq(kw, "TEMP") || String.eq(kw, "TEMPORARY"), tail, c, external)
+
+def exec_create(tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match tail:
+    case L.Keyword{+kw} <> rest: exec_create_kw(String.eq(kw, "TABLE"), kw, rest, c, external)
+    case _: bad_statement()
+
+def exec_insert_select(is_select: Bool, name: String, tail: L.Tokens, +c: Catalog, external: Entries) -> L.Checked(Edit):
+  match is_select:
+    case False{}: bad_statement()
+    case True{}:
+      do L.Checked<Edit>:
+        source : T.Table <- SQL.raw_query_tokens(L.Keyword{"SELECT"} <> tail, List.append(&2, SQL.Entry, external, visible(c)))
+        alter(c, name, AddSelection{source}, False{})
+
+def exec_insert_kind(is_values: Bool, kw: String, name: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match is_values:
+    case True{}: insert(c, name, tail)
+    case False{}: exec_insert_select(String.eq(kw, "SELECT"), name, tail, c, external)
+
+def exec_insert_target(rest: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match rest:
+    case L.Name{n} <> L.Keyword{+kw} <> t: exec_insert_kind(String.eq(kw, "VALUES"), kw, n, t, c, external)
+    case _: bad_statement()
+
+def exec_insert_into(is_into: Bool, rest: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match is_into:
+    case True{}: exec_insert_target(rest, c, external)
+    case False{}: bad_statement()
+
+def exec_insert(tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match tail:
+    case L.Keyword{kw} <> rest: exec_insert_into(String.eq(kw, "INTO"), rest, c, external)
+    case _: bad_statement()
+
+def exec_drop_kw(is_table: Bool, rest: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match is_table:
+    case True{}: drop_table(rest, c)
+    case False{}: bad_statement()
+
+def exec_drop(tail: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match tail:
+    case L.Keyword{kw} <> rest: exec_drop_kw(String.eq(kw, "TABLE"), rest, c)
+    case _: bad_statement()
+
+def exec_delete_kw(is_from: Bool, rest: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match is_from:
+    case True{}: delete_rows(rest, c)
+    case False{}: bad_statement()
+
+def exec_delete(tail: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match tail:
+    case L.Keyword{kw} <> rest: exec_delete_kw(String.eq(kw, "FROM"), rest, c)
+    case _: bad_statement()
+
+def exec_update_set(is_set: Bool, name: String, rest: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match is_set:
+    case True{}: update_rows(P.split(rest, L.Keyword{"WHERE"}), name, c)
+    case False{}: bad_statement()
+
+def exec_update(tail: L.Tokens, c: Catalog) -> L.Checked(Edit):
+  match tail:
+    case L.Name{name} <> L.Keyword{kw} <> rest: exec_update_set(String.eq(kw, "SET"), name, rest, c)
+    case _: bad_statement()
+
+def exec_select(tail: L.Tokens, +c: Catalog, external: Entries) -> L.Checked(Edit):
+  do L.Checked<Edit>:
+    _ : T.Table <- SQL.query_tokens(L.Keyword{"SELECT"} <> tail, List.append(&2, SQL.Entry, external, visible(c)))
+    return Edit{c, False{}}
+
+def dispatch_select(ok: Bool, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match ok:
+    case True{}: exec_select(tail, c, external)
+    case False{}: bad_statement()
+
+def dispatch_update(ok: Bool, kw: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match ok:
+    case True{}: exec_update(tail, c)
+    case False{}: dispatch_select(String.eq(kw, "SELECT"), tail, c, external)
+
+def dispatch_delete(ok: Bool, +kw: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match ok:
+    case True{}: exec_delete(tail, c)
+    case False{}: dispatch_update(String.eq(kw, "UPDATE"), kw, tail, c, external)
+
+def dispatch_drop(ok: Bool, +kw: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match ok:
+    case True{}: exec_drop(tail, c)
+    case False{}: dispatch_delete(String.eq(kw, "DELETE"), kw, tail, c, external)
+
+def dispatch_insert(ok: Bool, +kw: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match ok:
+    case True{}: exec_insert(tail, c, external)
+    case False{}: dispatch_drop(String.eq(kw, "DROP"), kw, tail, c, external)
+
+def dispatch_create(ok: Bool, +kw: String, tail: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
+  match ok:
+    case True{}: exec_create(tail, c, external)
+    case False{}: dispatch_insert(String.eq(kw, "INSERT"), kw, tail, c, external)
+
+def execute(tokens: L.Tokens, c: Catalog, external: Entries) -> L.Checked(Edit):
   match tokens:
-    case L.Keyword{"CREATE"} <> L.Keyword{"TABLE"} <> t: modified(create(t, c, False{}, external), True{})
-    case L.Keyword{"CREATE"} <> L.Keyword{"TEMP"} <> L.Keyword{"TABLE"} <> t: modified(create(t, c, True{}, external), False{})
-    case L.Keyword{"CREATE"} <> L.Keyword{"TEMPORARY"} <> L.Keyword{"TABLE"} <> t: modified(create(t, c, True{}, external), False{})
-    case L.Keyword{"INSERT"} <> L.Keyword{"INTO"} <> L.Name{n} <> L.Keyword{"VALUES"} <> t: insert(c, n, t)
-    case L.Keyword{"INSERT"} <> L.Keyword{"INTO"} <> L.Name{n} <> L.Keyword{"SELECT"} <> t:
-      do L.Checked<Edit>:
-        source : T.Table <- SQL.raw_query_tokens(L.Keyword{"SELECT"} <> t, List.append(&2, SQL.Entry, external, visible(c)))
-        alter(c, n, AddSelection{source}, False{})
-    case L.Keyword{"DROP"} <> L.Keyword{"TABLE"} <> t: drop_table(t, c)
-    case L.Keyword{"DELETE"} <> L.Keyword{"FROM"} <> t: delete_rows(t, c)
-    case L.Keyword{"UPDATE"} <> L.Name{name} <> L.Keyword{"SET"} <> t: update_rows(P.split(t, L.Keyword{"WHERE"}), name, c)
-    case L.Keyword{"SELECT"} <> t:
-      do L.Checked<Edit>:
-        _ : T.Table <- SQL.query_tokens(L.Keyword{"SELECT"} <> t, List.append(&2, SQL.Entry, external, visible(c)))
-        return Edit{c, False{}}
-    case _: L.error(Edit, "unsupported SQL statement")
+    case L.Keyword{+kw} <> tail: dispatch_create(String.eq(kw, "CREATE"), kw, tail, c, external)
+    case _: bad_statement()

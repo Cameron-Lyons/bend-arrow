@@ -100,11 +100,11 @@ def direction(previous: InputOrder, step: Cmp) -> InputOrder:
     case Backward{} GT{}: Backward{}
     case _ _: Unsorted{}
 
-def input_order(previous: InputOrder, acc: List<&2, SortRow>, next: Values) -> InputOrder:
-  match previous acc:
+def input_order(previous: InputOrder, last_key: Maybe<&2, Values>, next: Values) -> InputOrder:
+  match previous last_key:
     case Unsorted{} _: Unsorted{}
-    case state Nil{}: state
-    case state SortRow{last, _} <> _: direction(state, key_order(last, next, EQ{}))
+    case state None{}: state
+    case state Some{last}: direction(state, key_order(last, next, EQ{}))
 
 def finish_sort(order: InputOrder, reversed: List<&2, SortRow>) -> List<&2, SortRow>:
   match order:
@@ -112,21 +112,24 @@ def finish_sort(order: InputOrder, reversed: List<&2, SortRow>) -> List<&2, Sort
     case Unsorted{}: List.sort(~SortRow, ~before, List.reverse(&2, SortRow, reversed))
     case _: List.reverse(&2, SortRow, reversed)
 
-def sorted_rows(rows: T.Rows, +keys: List<&2, SortKey>, order: InputOrder, +acc: List<&2, SortRow>) -> L.Checked(List<&2, SortRow>):
+def sorted_rows(rows: T.Rows, +keys: List<&2, SortKey>, order: InputOrder, last_key: Maybe<&2, Values>, acc: List<&2, SortRow>) -> L.Checked(List<&2, SortRow>):
   match rows:
     case Nil{}: Done{finish_sort(order, acc)}
     case +row <> rest:
       do L.Checked<List<&2, SortRow>>:
         +values : Values <- row_keys(keys, row)
-        sorted_rows(rest, keys, input_order(order, acc, values), SortRow{values, row} <> acc)
+        sorted_rows(rest, keys, input_order(order, last_key, values), Some{values}, SortRow{values, row} <> acc)
 
 def sorted(rows: T.Rows, keys: List<&2, SortKey>) -> L.Checked(List<&2, SortRow>):
-  sorted_rows(rows, keys, FirstKey{}, Nil{})
+  sorted_rows(rows, keys, FirstKey{}, None{}, Nil{})
+
+def unkey_go(rows: List<&2, SortRow>, acc: T.Rows) -> T.Rows:
+  match rows:
+    case Nil{}: List.reverse(&2, List<&2, T.Cell>, acc)
+    case SortRow{_, row} <> rest: unkey_go(rest, row <> acc)
 
 def unkey(rows: List<&2, SortRow>) -> T.Rows:
-  match rows:
-    case Nil{}: Nil{}
-    case SortRow{_, row} <> rest: row <> unkey(rest)
+  unkey_go(rows, Nil{})
 
 def sortable(+kind: String) -> Bool:
   Maybe.is_some(&2, A.Physical, A.kind(kind)) || String.eq(kind, "HUGEINT") || String.eq(kind, "UHUGEINT") || String.eq(kind, "NULL")
