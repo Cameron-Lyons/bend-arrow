@@ -12,7 +12,7 @@ type ColumnType is Data:
 def flat(kind: Maybe<&2, A.Physical>, name: String) -> A.Outcome(ColumnType):
   match kind:
     case Some{p}: Done{Flat{p}}
-    case None{}: Fail{(22, "unsupported table column type " ++ name)}
+    case None{}: Fail{(T.err_inval(), "unsupported table column type " ++ name)}
 
 def column_type(name: String) -> A.Outcome(ColumnType):
   match name:
@@ -49,9 +49,9 @@ def row(kinds: List<&2, ColumnType>, values: List<&2, T.Cell>) -> A.Outcome(Unit
     case Nil{} Nil{}: Done{Unit{}}
     case kind <> ks x <> xs:
       do Result<&1, &1, U32 & String, Unit>:
-        _ : Unit <- Bool.pick(A.Outcome(Unit), cell(x, kind), Done{Unit{}}, Fail{(22, "cell disagrees with registered table schema")})
+        _ : Unit <- Bool.pick(A.Outcome(Unit), cell(x, kind), Done{Unit{}}, Fail{(T.err_inval(), "cell disagrees with registered table schema")})
         row(ks, xs)
-    case _ _: Fail{(22, "row width differs from registered table schema")}
+    case _ _: Fail{(T.err_inval(), "row width differs from registered table schema")}
 
 def rows(values: T.Rows, +kinds: List<&2, ColumnType>) -> A.Outcome(Unit):
   match values:

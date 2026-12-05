@@ -100,14 +100,22 @@ def unsigned_kind(+kind: String) -> Bool:
 def narrow_signed_kind(+kind: String) -> Bool:
   String.eq(kind, "TINYINT") || String.eq(kind, "SMALLINT")
 
-def signed_rank(kind: String) -> U32:
-  match kind:
-    case "TINYINT": 1
-    case "SMALLINT": 2
-    case "INT": 3
-    case "INTEGER": 3
-    case "BIGINT": 4
-    case _: 0
+def unsigned_rank(+kind: String) -> U32:
+  Bool.pick(U32, String.eq(kind, "UTINYINT"), 1,
+    Bool.pick(U32, String.eq(kind, "USMALLINT"), 2,
+      Bool.pick(U32, String.eq(kind, "UINTEGER") || String.eq(kind, "UINT"), 3,
+        Bool.pick(U32, String.eq(kind, "UBIGINT"), 4, 0))))
+
+def unsigned_widens(source: String, target: String) -> Bool:
+  +sr = unsigned_rank(source)
+  +tr = unsigned_rank(target)
+  U32.is_ne(sr, 0) && U32.is_ne(tr, 0) && U32.is_le(sr, tr)
+
+def signed_rank(+kind: String) -> U32:
+  Bool.pick(U32, String.eq(kind, "TINYINT"), 1,
+    Bool.pick(U32, String.eq(kind, "SMALLINT"), 2,
+      Bool.pick(U32, String.eq(kind, "INTEGER") || String.eq(kind, "INT"), 3,
+        Bool.pick(U32, String.eq(kind, "BIGINT"), 4, 0))))
 
 def signed_widens(source: String, target: String) -> Bool:
   +sr = signed_rank(source)
@@ -134,23 +142,83 @@ def unsigned_value(words: Words, +kind: String, label: String) -> L.Checked(Lite
   fits = String.eq(kind, "UBIGINT") || (U32.is_zero(hi) && U32.is_le(lo, unsigned_limit(kind)))
   expect(Literal, fits, Lit{T.Unsigned{hi, lo}, kind, label}, "unsigned literal exceeds its target type")
 
-def real_literal(+whole: String, +fraction: String, +negative: Bool, +kind: String) -> L.Checked(Literal):
+type NumParts is Data:
+  IntParts{digits: String}
+  RealParts{whole: String, frac: String, exp_neg: Bool, exp_digits: String}
+
+def split_num_exp_sign(neg: Bool, plus: Bool, rest: String, orig: String, whole: String, frac: String) -> NumParts:
+  match neg plus:
+    case True{} _: RealParts{whole, frac, True{}, rest}
+    case _ True{}: RealParts{whole, frac, False{}, rest}
+    case _ _: RealParts{whole, frac, False{}, orig}
+
+def split_num_exp(s: String, whole: String, frac: String) -> NumParts:
+  match s:
+    case SCon{Chr{+code}, +rest}:
+      split_num_exp_sign(U32.is_eq(code, 45), U32.is_eq(code, 43), rest, SCon{Chr{code}, rest}, whole, frac)
+    case empty: RealParts{whole, frac, False{}, empty}
+
+def split_num_frac_next(is_exp: Bool, rest: String, whole: String, acc: String, cont: Unit -> NumParts) -> NumParts:
+  match is_exp:
+    case True{}: split_num_exp(rest, whole, String.reverse(acc))
+    case False{}: cont(Unit{})
+
+def split_num_frac(s: String, +whole: String, +acc: String) -> NumParts:
+  match s:
+    case SNil{}: RealParts{whole, String.reverse(acc), False{}, "0"}
+    case SCon{Chr{+code}, +rest}:
+      split_num_frac_next(U32.is_eq(code, 101) || U32.is_eq(code, 69), rest, whole, acc, _ => split_num_frac(rest, whole, SCon{Chr{code}, acc}))
+
+def split_num_int_next(is_dot: Bool, is_exp: Bool, rest: String, acc: String, cont: Unit -> NumParts) -> NumParts:
+  match is_dot is_exp:
+    case True{} _: split_num_frac(rest, String.reverse(acc), "")
+    case _ True{}: split_num_exp(rest, String.reverse(acc), "")
+    case _ _: cont(Unit{})
+
+def split_num_int(s: String, +acc: String) -> NumParts:
+  match s:
+    case SNil{}: IntParts{String.reverse(acc)}
+    case SCon{Chr{+code}, +rest}:
+      split_num_int_next(U32.is_eq(code, 46), U32.is_eq(code, 101) || U32.is_eq(code, 69), rest, acc, _ => split_num_int(rest, SCon{Chr{code}, acc}))
+
+def split_num(s: String) -> NumParts:
+  split_num_int(s, "")
+
+def is_plain_int_parts(parts: NumParts) -> Bool:
+  match parts:
+    case IntParts{_}: True{}
+    case RealParts{_, _, _, _}: False{}
+
+def is_plain_int(s: String) -> Bool:
+  is_plain_int_parts(split_num(s))
+
+def is_numeric_tokens(tokens: L.Tokens) -> Bool:
+  match tokens:
+    case L.Number{_} <> Nil{}: True{}
+    case L.Symbol{45} <> L.Number{_} <> Nil{}: True{}
+    case L.Symbol{43} <> L.Number{_} <> Nil{}: True{}
+    case _: False{}
+
+def real_sci_literal(whole: String, fraction: String, exp_neg: Bool, exp_digits: String, negative: Bool, +kind: String, label: String) -> L.Checked(Literal):
   do L.Checked<Literal>:
-    c : T.Cell <- Real.parse(whole, fraction, negative, kind)
-    return Lit{c, kind, Bool.pick(String, negative, "-", "") ++ whole ++ "." ++ fraction}
+    c : T.Cell <- Real.parse_sci(whole, fraction, exp_neg, exp_digits, negative, kind)
+    return Lit{c, kind, label}
 
 def bad_literal() -> L.Checked(Literal):
   L.error(Literal, "expected an integer, string, boolean, or NULL literal")
 
-def number_literal(whole: String, tail: L.Tokens, negative: Bool) -> L.Checked(Literal):
-  match tail:
-    case Nil{}: integer(whole, negative)
-    case L.Symbol{46} <> L.Number{f} <> Nil{}: real_literal(whole, f, negative, "DOUBLE")
-    case _: bad_literal()
+def number_parts_literal(parts: NumParts, +raw: String, +negative: Bool) -> L.Checked(Literal):
+  match parts:
+    case IntParts{digits}: integer(digits, negative)
+    case RealParts{w, f, en, ed}:
+      real_sci_literal(w, f, en, ed, negative, "DOUBLE", Bool.pick(String, negative, "-" ++ raw, raw))
 
-def neg_literal(tail: L.Tokens) -> L.Checked(Literal):
+def number_literal(+raw: String, negative: Bool) -> L.Checked(Literal):
+  number_parts_literal(split_num(raw), raw, negative)
+
+def signed_literal(tail: L.Tokens, negative: Bool) -> L.Checked(Literal):
   match tail:
-    case L.Number{w} <> rest: number_literal(w, rest, True{})
+    case L.Number{w} <> Nil{}: number_literal(w, negative)
     case _: bad_literal()
 
 def keyword_literal_null(is_null: Bool) -> L.Checked(Literal):
@@ -170,8 +238,9 @@ def keyword_literal(is_true: Bool, +kw: String) -> L.Checked(Literal):
 
 def literal(tokens: L.Tokens) -> L.Checked(Literal):
   match tokens:
-    case L.Number{w} <> tail: number_literal(w, tail, False{})
-    case L.Symbol{45} <> tail: neg_literal(tail)
+    case L.Number{w} <> Nil{}: number_literal(w, False{})
+    case L.Symbol{45} <> tail: signed_literal(tail, True{})
+    case L.Symbol{43} <> tail: signed_literal(tail, False{})
     case L.StringLiteral{+s} <> Nil{}: Done{Lit{T.Utf8{s}, "VARCHAR", s}}
     case L.Keyword{+kw} <> Nil{}: keyword_literal(String.eq(kw, "TRUE"), kw)
     case _: bad_literal()
@@ -235,9 +304,17 @@ def alias(found: Bool, rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
     case True{}: alias_tail(rest)
     case False{}: alias_none(rest)
 
-# INT and INTEGER name the same SQL type.
+# Normalize SQL type aliases to canonical Bend-Arrow column type names.
 def canonical_type(+kind: String) -> String:
-  Bool.pick(String, String.eq(kind, "INT"), "INTEGER", kind)
+  Bool.pick(String, String.eq(kind, "INT"), "INTEGER",
+    Bool.pick(String, String.eq(kind, "UINT"), "UINTEGER",
+      Bool.pick(String, String.eq(kind, "REAL"), "FLOAT",
+        Bool.pick(String, String.eq(kind, "TEXT"), "VARCHAR",
+          Bool.pick(String, String.eq(kind, "BOOL"), "BOOLEAN",
+            Bool.pick(String, String.eq(kind, "BYTEA"), "BLOB", kind))))))
+
+def target_numeric_kind(+kind: String) -> Bool:
+  unsigned_kind(kind) || narrow_signed_kind(kind) || String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE")
 
 def cast_type_name(rest: L.Tokens) -> L.Checked(String):
   match rest:
@@ -268,7 +345,7 @@ def signed_or_real_expr(+kind: String, +whole: String, +negative: Bool, narrow: 
         return Constant{narrowed}
     case False{}:
       do L.Checked<Expr>:
-        value : Literal <- real_literal(whole, "0", negative, kind)
+        value : Literal <- real_sci_literal(whole, "", False{}, "0", negative, kind, Bool.pick(String, negative, "-" ++ whole, whole))
         return Constant{value}
 
 def numeric_expr(+kind: String, +whole: String, +negative: Bool, unsigned: Bool) -> L.Checked(Expr):
@@ -281,24 +358,27 @@ def numeric_expr(+kind: String, +whole: String, +negative: Bool, unsigned: Bool)
         return Constant{value}
     case False{}: signed_or_real_expr(kind, whole, negative, narrow_signed_kind(kind))
 
-def cast_number(whole: String, tail: L.Tokens, negative: Bool, +kind: String, orig: L.Tokens) -> L.Checked(Expr):
-  match tail:
-    case Nil{}: numeric_expr(kind, whole, negative, unsigned_kind(kind))
-    case L.Symbol{46} <> L.Number{f} <> Nil{}:
+def cast_number_parts(parts: NumParts, +raw: String, +negative: Bool, +kind: String) -> L.Checked(Expr):
+  match parts:
+    case IntParts{digits}: numeric_expr(kind, digits, negative, unsigned_kind(kind))
+    case RealParts{w, f, en, ed}:
       do L.Checked<Expr>:
-        v : Literal <- real_literal(whole, f, negative, kind)
+        v : Literal <- real_sci_literal(w, f, en, ed, negative, kind, Bool.pick(String, negative, "-" ++ raw, raw))
         return Constant{v}
-    case _: expression(orig)
 
-def cast_neg(tail: L.Tokens, kind: String, orig: L.Tokens) -> L.Checked(Expr):
+def cast_number(+raw: String, negative: Bool, kind: String) -> L.Checked(Expr):
+  cast_number_parts(split_num(raw), raw, negative, kind)
+
+def cast_signed(tail: L.Tokens, negative: Bool, kind: String, orig: L.Tokens) -> L.Checked(Expr):
   match tail:
-    case L.Number{w} <> rest: cast_number(w, rest, True{}, kind, orig)
+    case L.Number{w} <> Nil{}: cast_number(w, negative, kind)
     case _: expression(orig)
 
 def cast_expr(+tokens: L.Tokens, kind: String) -> L.Checked(Expr):
   match tokens:
-    case L.Number{w} <> rest: cast_number(w, rest, False{}, kind, tokens)
-    case L.Symbol{45} <> rest: cast_neg(rest, kind, tokens)
+    case L.Number{w} <> Nil{}: cast_number(w, False{}, kind)
+    case L.Symbol{45} <> rest: cast_signed(rest, True{}, kind, tokens)
+    case L.Symbol{43} <> rest: cast_signed(rest, False{}, kind, tokens)
     case ts: expression(ts)
 
 def typed_branch(special: Bool, tokens: L.Tokens, kind: String) -> L.Checked(Expr):
@@ -309,9 +389,7 @@ def typed_branch(special: Bool, tokens: L.Tokens, kind: String) -> L.Checked(Exp
 def typed_expr(cast: Maybe<&2, String>, tokens: L.Tokens) -> L.Checked(Expr):
   match cast:
     case None{}: expression(tokens)
-    case Some{+kind}:
-      numeric = unsigned_kind(kind) || narrow_signed_kind(kind) || String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE")
-      typed_branch(numeric, tokens, kind)
+    case Some{+kind}: typed_branch(target_numeric_kind(kind), tokens, kind)
 
 def literal_from_expr(e: Expr) -> L.Checked(Literal):
   match e:
@@ -321,7 +399,7 @@ def literal_from_expr(e: Expr) -> L.Checked(Literal):
 def cast_literal_checked(lit: Literal, +target: String) -> L.Checked(Literal):
   Lit{cell, +old, label} = lit
   +source = canonical_type(old)
-  allowed = String.eq(source, target) || signed_widens(source, target) || (String.eq(source, "NULL") && supported_null_cast(target))
+  allowed = String.eq(source, target) || signed_widens(source, target) || unsigned_widens(source, target) || (String.eq(source, "NULL") && supported_null_cast(target))
   expect(Literal, allowed, Lit{cell, target, label}, "unsupported SQL cast")
 
 def typed_literal_split(s: Split) -> L.Checked(Literal):

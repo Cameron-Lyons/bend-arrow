@@ -77,10 +77,75 @@ def registration(+db: DB.Connection) -> IO(Unit):
     t : T.Table <- IO.try(T.Table, DB.query(db, "SELECT count(*) FROM checked"))
     expect(scalar(t, 1), "valid registration after a rejected table lost rows")
 
+def parts_eq(m: Maybe<&2, T.Words64>, hi: U32, lo: U32) -> Bool:
+  match m:
+    case Some{(h, l)}: U32.is_eq(h, hi) && U32.is_eq(l, lo)
+    case None{}: False{}
+
+def parts_none(m: Maybe<&2, T.Words64>) -> Bool:
+  match m:
+    case None{}: True{}
+    case Some{_}: False{}
+
+def check_table_int_helpers() -> IO(Unit):
+  do IO<Unit>:
+    expect(parts_eq(T.int64_parts(T.int64_from_u32(42)), 0, 42), "int64_from_u32 failed")
+    expect(parts_eq(T.int64_parts(T.int64_from_i32(0)), 0, 0), "int64_from_i32(0) failed")
+    expect(parts_eq(T.int64_parts(T.int64_from_i32(2147483647)), 0, 2147483647), "int64_from_i32(INT32_MAX) failed")
+    expect(parts_eq(T.int64_parts(T.int64_from_i32(2147483648)), 4294967295, 2147483648), "int64_from_i32(INT32_MIN) failed")
+    expect(parts_eq(T.int64_parts(T.int64_from_i32(4294967295)), 4294967295, 4294967295), "int64_from_i32(-1) failed")
+    expect(parts_eq(T.int64_parts(T.int64_neg_u32(0)), 0, 0), "int64_neg_u32(0) failed")
+    expect(parts_eq(T.int64_parts(T.int64_neg_u32(1)), 4294967295, 4294967295), "int64_neg_u32(1) failed")
+    expect(parts_eq(T.int64_parts(T.int64_neg_u32(4294967295)), 4294967295, 1), "int64_neg_u32(U32_MAX) failed")
+    expect(parts_eq(T.uint64_parts(T.uint64_from_u32(4294967295)), 0, 4294967295), "uint64_from_u32 failed")
+    expect(parts_none(T.int64_parts(T.uint64_from_u32(1))) && parts_none(T.uint64_parts(T.int64_from_u32(1))), "parts accessor matched wrong cell kind")
+
+def check_table_double_helpers() -> IO(Unit):
+  do IO<Unit>:
+    expect(parts_eq(T.double_parts(T.double_from_u32(0)), 0, 0), "double_from_u32(0) failed")
+    expect(parts_eq(T.double_parts(T.double_from_u32(1)), 1072693248, 0), "double_from_u32(1) failed")
+    expect(parts_eq(T.double_parts(T.double_from_u32(3)), 1074266112, 0), "double_from_u32(3) failed")
+    expect(parts_eq(T.double_parts(T.double_from_u32(1048576)), 1093664768, 0), "double_from_u32(2^20) failed")
+    expect(parts_eq(T.double_parts(T.double_from_u32(2097151)), 1094713343, 0), "double_from_u32(2^21-1) failed")
+    expect(parts_eq(T.double_parts(T.double_from_u32(2097153)), 1094713344, 2147483648), "double_from_u32(2^21+1) failed")
+    expect(parts_eq(T.double_parts(T.double_from_u32(4294967295)), 1106247679, 4292870144), "double_from_u32(U32_MAX) failed")
+    expect(parts_eq(T.double_parts(T.double_from_i32(4294967295)), 3220176896, 0), "double_from_i32(-1) failed")
+    expect(parts_eq(T.double_parts(T.double_from_i32(2147483648)), 3252682752, 0), "double_from_i32(INT32_MIN) failed")
+
+def check_table_f32_and_errors() -> IO(Unit):
+  do IO<Unit>:
+    expect(parts_eq(T.double_parts(T.double_from_f32(1.5)), 1073217536, 0), "double_from_f32(1.5) failed")
+    expect(parts_eq(T.double_parts(T.double_from_f32(T.float_bits(2147483648))), 2147483648, 0), "double_from_f32(-0.0) failed")
+    expect(parts_eq(T.double_parts(T.double_from_f32(T.float_bits(2139095040))), 2146435072, 0), "double_from_f32(+Inf) failed")
+    expect(parts_eq(T.double_parts(T.double_from_f32(T.float_bits(2143289344))), 2146959360, 0), "double_from_f32(qNaN) failed")
+    expect(parts_eq(T.double_parts(T.double_from_f32(T.float_bits(1))), 916455424, 0), "double_from_f32(min subnormal) failed")
+    expect(parts_eq(T.double_parts(T.double_from_f32(T.float_bits(8388607))), 940572671, 3221225472), "double_from_f32(max subnormal) failed")
+    expect(parts_eq(T.double_parts(T.double_bits(1072693248, 0)), 1072693248, 0), "double_bits failed")
+    expect(U32.is_eq(T.err_badf(), 9) && U32.is_eq(T.err_again(), 11) && U32.is_eq(T.err_acces(), 13) && U32.is_eq(T.err_inval(), 22) && U32.is_eq(T.err_rofs(), 30) && U32.is_eq(T.err_overflow(), 75) && U32.is_eq(T.err_inprogress(), 115), "error code constant mismatch")
+    expect(String.eq(T.err_name(T.err_inval()), "EINVAL") && String.eq(T.err_name(T.err_inprogress()), "EINPROGRESS") && String.eq(T.err_name(999), "ERR_999"), "err_name mismatch")
+
+def check_cell_helpers(+db: DB.Connection) -> IO(Unit):
+  cols : List<&2, T.Column> = [
+    T.Column{"n", "INTEGER"}, T.Column{"b", "BOOLEAN"}, T.Column{"i", "INTEGER"},
+    T.Column{"l", "BIGINT"}, T.Column{"u", "UINTEGER"}, T.Column{"ul", "UBIGINT"},
+    T.Column{"f", "FLOAT"}, T.Column{"d", "DOUBLE"}, T.Column{"s", "VARCHAR"}, T.Column{"raw", "BLOB"}]
+  row : List<&2, T.Cell> = [
+    T.cell_null(), T.cell_bool(True{}), T.cell_i32(4294967291),
+    T.cell_i64(0, 100), T.cell_u32(7), T.cell_u64(0, 99),
+    T.cell_f32(2.5), T.cell_f64(1072693248, 0), T.cell_text("ok"), T.cell_blob([1, 2])]
+  do IO<Unit>:
+    IO.try(Unit, DB.register(db, "ergonomic", T.Table{cols, [row]}))
+    t : T.Table <- IO.try(T.Table, DB.query(db, "SELECT count(*) FROM ergonomic WHERE i = -5 AND b = true AND s = 'ok' AND d = 1.0"))
+    expect(scalar(t, 1), "ergonomic cell constructor table query failed")
+
 def main() -> IO(Unit):
   do IO<Unit>:
+    check_table_int_helpers()
+    check_table_double_helpers()
+    check_table_f32_and_errors()
     +src : DB.Connection <- IO.try(DB.Connection, DB.memory())
     +dst : DB.Connection <- IO.try(DB.Connection, DB.memory())
+    check_cell_helpers(src)
     registration(src)
     expect(String.eq(Parquet.path_literal("'a''β'"), "'''a''''β'''"), "incorrect SQL path quoting")
     empty_table : T.Table <- IO.try(T.Table, DB.query(src, "SELECT 0::BIGINT AS amount WHERE false"))

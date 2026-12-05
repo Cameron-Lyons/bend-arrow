@@ -6,14 +6,14 @@ Query tables, read and write Parquet, and exchange Apache Arrow IPC streams in B
 
 ### From BendHub
 
-BendHub package versions use Bend 2's four-part format (`0.1.0.0`, corresponding to Git release `v0.1.0`):
+BendHub package versions use Bend 2's four-part format (`0.2.0.0`, corresponding to Git release `v0.2.0`):
 
 ```python
 import Base
-import cameron-lyons-bend-arrow@0.1.0.0/src/db.bend as DB
-import cameron-lyons-bend-arrow@0.1.0.0/src/table.bend as T
-import cameron-lyons-bend-arrow@0.1.0.0/src/parquet.bend as Parquet
-import cameron-lyons-bend-arrow@0.1.0.0/src/arrow.bend as Arrow
+import cameron-lyons-bend-arrow@0.2.0.0/src/db.bend as DB
+import cameron-lyons-bend-arrow@0.2.0.0/src/table.bend as T
+import cameron-lyons-bend-arrow@0.2.0.0/src/parquet.bend as Parquet
+import cameron-lyons-bend-arrow@0.2.0.0/src/arrow.bend as Arrow
 ```
 
 The root entrypoint [package.bend](package.bend) imports every public module (`src/arrow.bend`, `src/db.bend`, `src/parquet.bend`, `src/sql.bend`, `src/table.bend`, `src/store.bend`, `src/catalog.bend`) and ships MIT license files beside both the root and `src/` modules.
@@ -45,13 +45,16 @@ Import [src/db.bend](src/db.bend) as `DB` for the connection API and [src/table.
 | `DB.memory()` or `DB.open(":memory:")` | Create an isolated in-memory database. |
 | `DB.open(path)` | Open or create a Bend database file. Falls back to read-only access on `EACCES`/`EROFS` so `DB.query` succeeds while persistent writes fail cleanly. |
 | `DB.query(db, sql)` | Refresh committed state (outside a transaction), persist the refreshed snapshot in the connection, and return a `T.Table` of ordered column definitions and typed rows. |
-| `DB.exec(db, sql)` | Execute statements, including `CREATE [TEMP] TABLE`, `CREATE [TEMP] TABLE … AS SELECT`, `INSERT INTO … VALUES`, `INSERT INTO … SELECT`, `UPDATE`, `DELETE`, `DROP TABLE [IF EXISTS]`, `BEGIN`, `COMMIT`, and `ROLLBACK`. |
+| `DB.exec(db, sql)` | Execute statements, including `CREATE [TEMP] TABLE`, `CREATE [TEMP] TABLE … AS SELECT`, `INSERT INTO … VALUES`, `INSERT INTO … SELECT`, `UPDATE`, `DELETE`, `DROP TABLE [IF EXISTS]`, `BEGIN`, `COMMIT`, `ROLLBACK`, and `VACUUM`. |
+| `DB.vacuum(db)` | Compact a file-backed `.benddb` log to a single checkpoint frame. Clean no-op on `:memory:`; fails inside an active transaction (`EINVAL`) or on a read-only database (`EACCES`/`EROFS`). |
 | `DB.register(db, name, table)` | Add a connection-local temporary table. A name collision, unsupported column type, or row that disagrees with the schema returns an error. |
 | `DB.close(db)` | Close the session and discard any uncommitted transaction. |
 
 The `SELECT` evaluator supports column names, aliases, literals, `*` (requiring a `FROM` clause), `COUNT(*)`, `COUNT(column)` for non-null values, and `SUM(column)` for signed or unsigned integers up to 64 bits (accumulated in 128 bits; the final sum must fit a signed `BIGINT`). Sources include named tables, `(VALUES …) AS t(columns)`, `range(n)` (capped at `1,048,576` rows), and `read_parquet('path')`. A `WHERE` clause compares a column with a literal (optionally cast with `::TYPE`) or checks `IS [NOT] NULL`, with `AND`, `OR`, and parentheses (`AND` binds more tightly than `OR`). Group by one or more input columns and order by one or more output columns (`ASC` or `DESC`, with `NULL` sorting last in either direction). Unsupported SQL syntax returns an error.
 
-Identifiers can be double-quoted and strings single-quoted; double the matching quote to embed one. Explicit `CREATE TABLE` column declarations accept `INT`/`INTEGER`, `BIGINT`, `VARCHAR`, and `BOOLEAN`. Use `CREATE [TEMP] TABLE … AS SELECT …` to derive a schema from a query (duplicate column names are rejected case-insensitively). `::TYPE` casts are supported in `SELECT`, `VALUES`, `WHERE`, and `UPDATE SET`—including `::TINYINT`, `::SMALLINT`, `::INTEGER`/`::INT`, `::BIGINT`, unsigned integer types, `::FLOAT`, `::DOUBLE`, `::VARCHAR`, `::BOOLEAN`, and `NULL::BLOB`. A bare `NULL` result defaults to `INTEGER` unless a cast or insert target supplies its type. `INSERT INTO … SELECT` matches columns by position and accepts lossless signed integer widening (`TINYINT` → `SMALLINT` → `INTEGER` → `BIGINT`).
+SQL comments (`-- …` to newline or EOF, and `/* … */` block comments; unterminated `/*` is rejected) are supported everywhere outside string literals and quoted identifiers. Numeric literals support scientific notation (`1e5`, `1E5`, `1.5e-3`, `2.5E+4`), leading/trailing decimal points (`.5`, `1.`), and unary `+` (`+1`, `+1.5`, `+1e3`) across `SELECT`, `WHERE`, `VALUES`, `INSERT`, and `UPDATE`, with exact IEEE-754 binary64/binary32 round-to-nearest-ties-to-even (underflow rounds to `±0.0`; out-of-range finite overflow and malformed exponents like `1e`, `1e+`, `1e-` return `EINVAL`).
+
+Identifiers can be double-quoted and strings single-quoted; double the matching quote to embed one. Explicit `CREATE [TEMP] TABLE` column declarations accept every supported Bend-Arrow type and common SQL aliases, normalized to canonical names: `TINYINT`, `SMALLINT`, `INT`/`INTEGER`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINTEGER`/`UINT`, `UBIGINT`, `FLOAT`/`REAL`, `DOUBLE`, `VARCHAR`/`TEXT`, `BOOLEAN`/`BOOL`, and `BLOB`/`BYTEA`. Uncast numeric literals in `INSERT INTO … VALUES` and `UPDATE … SET` are range-checked and encoded directly to the target column type. Use `CREATE [TEMP] TABLE … AS SELECT …` to derive a schema from a query (duplicate column names are rejected case-insensitively). `::TYPE` casts are supported in `SELECT`, `VALUES`, `WHERE`, and `UPDATE SET`—including all signed/unsigned integer types, `::FLOAT`/`::REAL`, `::DOUBLE`, `::VARCHAR`/`::TEXT`, `::BOOLEAN`/`::BOOL`, and `NULL::BLOB`/`NULL::BYTEA`. A bare `NULL` result defaults to `INTEGER` unless a cast or insert target supplies its type. `INSERT INTO … SELECT` matches columns by position and accepts lossless signed (`TINYINT` → `SMALLINT` → `INTEGER` → `BIGINT`) and unsigned (`UTINYINT` → `USMALLINT` → `UINTEGER` → `UBIGINT`) integer widening.
 
 ```sql
 SELECT region, sum(amount) AS total
@@ -70,9 +73,20 @@ For `FLOAT` and `DOUBLE` values, SQL comparisons (`WHERE`), grouping (`GROUP BY`
 - `NaN` compares equal to `NaN` (`EQ`) and strictly greater than `+Inf` (`GT`) and all finite numbers.
 - In `ORDER BY`, `NaN` sorts after `+Inf` in `ASC` order (and first in `DESC` order), while `NULL` always sorts last in both `ASC` and `DESC`.
 
-### Transactions and persistence
+### Transactions, persistence, and `VACUUM`
 
-File-backed connections refresh committed data before each statement outside a transaction, including statements in the same `DB.exec` call. A transaction reads a snapshot. A competing commit against the same revision returns error `11` (conflict) and ends the losing transaction. If a write succeeds but its confirmation cannot be read, the connection reports error `115`; retry `COMMIT` on that connection to resolve the original write. Temporary tables stay local to their connection. The store appends full catalog snapshots, so group related writes in a transaction to avoid serializing a snapshot for every statement.
+File-backed connections refresh committed data before each statement outside a transaction, including statements in the same `DB.exec` call. A transaction reads a snapshot. A competing commit against the same revision returns error `11` (`T.err_again()`) and ends the losing transaction. If a write succeeds but its confirmation cannot be read, the connection reports error `115` (`T.err_inprogress()`); retry `COMMIT` on that connection to resolve the original write. Temporary tables stay local to their connection. The store appends full catalog snapshots, so group related writes in a transaction to avoid serializing a snapshot for every statement.
+
+Use `DB.vacuum(db)` or `DB.exec(db, "VACUUM")` (or `Store.compact(path, entries)` directly) to compact a `.benddb` append log down to a single `BDB3` checkpoint frame with a strictly incremented revision. Compaction verifies write permission on the target file, writes the compacted frame to an exclusively created sibling temp file (`<path>.compact.<hex>`), closes it, and atomically replaces `<path>` via same-directory `mv -f --` (`rename(2)`), cleaning up the temp file via `rm -f --` on any error. `VACUUM` is rejected inside an active transaction (`EINVAL`) and on read-only databases (`EACCES`/`EROFS`), and is a clean no-op on `:memory:`. Concurrent connections reload the compacted file automatically on their next statement outside a transaction, while an in-flight transaction from an older revision conflicts cleanly with error `11`. Because Bend 2.0.40's `Base.File` does not expose `fsync` (`File.sync`) or `File.rename`/`File.remove`, compaction is atomic against process crashes and concurrent readers, while durability across sudden OS power loss depends on kernel page-cache writeback.
+
+### Table cell and error helpers
+
+[src/table.bend](src/table.bend) preserves all raw constructors (`T.Null{}`, `T.Signed{hi, lo}`, `T.Unsigned{hi, lo}`, `T.Double{hi, lo}`, …) and also provides ergonomic helpers:
+
+- **64-bit integer helpers:** `T.int64_from_i32(bits)`, `T.int64_from_u32(n)`, `T.int64_neg_u32(mag)`, `T.int64_parts(cell)`, `T.uint64_from_u32(n)`, `T.uint64_parts(cell)`.
+- **IEEE-754 floating-point helpers:** `T.double_from_u32(n)`, `T.double_from_i32(bits)`, `T.double_from_f32(f)`, `T.double_bits(hi, lo)`, `T.double_parts(cell)`, `T.float_bits(bits)`.
+- **Cell constructors:** `T.cell_null()`, `T.cell_bool(b)`, `T.cell_i32(bits)`, `T.cell_i64(hi, lo)`, `T.cell_u32(n)`, `T.cell_u64(hi, lo)`, `T.cell_f32(f)`, `T.cell_f64(hi, lo)`, `T.cell_text(s)`, `T.cell_blob(bytes)`.
+- **Named error constants & formatter:** `T.err_noent()`, `T.err_io()`, `T.err_badf()`, `T.err_again()`, `T.err_acces()`, `T.err_exist()`, `T.err_inval()`, `T.err_rofs()`, `T.err_overflow()`, `T.err_inprogress()`, and `T.err_name(code)`.
 
 ## Parquet and Arrow
 
@@ -100,20 +114,20 @@ Arrow interchange reads little-endian, uncompressed V4 and V5 IPC **streams** an
 
 ## Error codes
 
-Fallible operations return `Fail{(code, message)}` using POSIX errno values:
+Fallible operations return `Fail{(code, message)}` using POSIX errno values, exposed as named constants and formatted by `T.err_name(code)` in [src/table.bend](src/table.bend):
 
-| Code | Meaning |
-| --- | --- |
-| `2` (`ENOENT`) | File or directory does not exist. |
-| `5` (`EIO`) | Interrupted database append or low-level I/O error. |
-| `9` (`EBADF`) | Database connection has already been closed. |
-| `11` (`EAGAIN`) | Transaction commit conflict against a newer revision. |
-| `13` (`EACCES`) | Permission denied (e.g., writing to a read-only `.benddb`). |
-| `17` (`EEXIST`) | Output file already exists (writers open exclusively). |
-| `22` (`EINVAL`) | SQL syntax/type/schema error, invalid cast, malformed IPC/Parquet/UTF-8 input, or unsupported feature. |
-| `30` (`EROFS`) | Read-only filesystem. |
-| `75` (`EOVERFLOW`) | File, stream, or scan limit exceeded (`>= 2 GiB`). |
-| `115` (`EINPROGRESS`) | Commit outcome could not be confirmed; retry `COMMIT` on the same connection. |
+| Code | Constant | Meaning |
+| --- | --- | --- |
+| `2` (`ENOENT`) | `T.err_noent()` | File or directory does not exist. |
+| `5` (`EIO`) | `T.err_io()` | Interrupted database append, compaction rename failure, or low-level I/O error. |
+| `9` (`EBADF`) | `T.err_badf()` | Database connection has already been closed. |
+| `11` (`EAGAIN`) | `T.err_again()` | Transaction commit conflict against a newer revision. |
+| `13` (`EACCES`) | `T.err_acces()` | Permission denied (e.g., writing or running `VACUUM` on a read-only `.benddb`). |
+| `17` (`EEXIST`) | `T.err_exist()` | Output file already exists (writers open exclusively). |
+| `22` (`EINVAL`) | `T.err_inval()` | SQL syntax/type/schema error, `VACUUM` inside a transaction, invalid cast, malformed IPC/Parquet/UTF-8 input, or unsupported feature. |
+| `30` (`EROFS`) | `T.err_rofs()` | Read-only filesystem. |
+| `75` (`EOVERFLOW`) | `T.err_overflow()` | File, stream, scan, or revision limit exceeded (`>= 2 GiB`). |
+| `115` (`EINPROGRESS`) | `T.err_inprogress()` | Commit outcome could not be confirmed; retry `COMMIT` on the same connection. |
 
 ## Verification
 

@@ -4,7 +4,23 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-Note: BendHub package versions use Bend 2's four-part format (`cameron-lyons-bend-arrow@0.1.0.0`).
+Note: BendHub package versions use Bend 2's four-part format (`cameron-lyons-bend-arrow@0.2.0.0`).
+
+## [0.2.0] - 2026-12-05
+
+### Added
+- **`.benddb` log compaction & `VACUUM` (`src/store.bend`, `src/db.bend`, `src/sql_lexer.bend`):**
+  - Added `BDB3` checkpoint frame format (FNV-1a checksummed, strictly monotonic revision) and `Store.compact(path, entries)` / `Store.compact_at(path, rev, entries)` writing a single compacted snapshot to an exclusively created sibling temp file (`<path>.compact.<hex>`) and atomically replacing `<path>` via `mv -f --` with `rm -f --` cleanup on error (documenting Bend 2.0.40's lack of `File.sync` / `File.rename` / `File.remove`).
+  - Exposed `DB.vacuum(db)` and SQL `VACUUM` in `DB.exec(db, "VACUUM")`, updating the connection session under the channel lock while preserving temporary tables, rejecting execution inside active transactions (`EINVAL`) and on read-only databases (`EACCES`/`EROFS`), and treating `:memory:` as a clean no-op.
+- **Ergonomic `Table` constructors, accessors & error constants (`src/table.bend`):**
+  - Added 64-bit signed/unsigned helpers (`int64_from_i32`, `int64_from_u32`, `int64_neg_u32`, `int64_parts`, `uint64_from_u32`, `uint64_parts`), exact bit-level IEEE-754 helpers (`double_from_u32`, `double_from_i32`, `double_from_f32`, `double_bits`, `double_parts`, `float_bits`), and cell constructors (`cell_null`, `cell_bool`, `cell_i32`, `cell_i64`, `cell_u32`, `cell_u64`, `cell_f32`, `cell_f64`, `cell_text`, `cell_blob`).
+  - Added named POSIX error constants (`err_noent`, `err_io`, `err_badf`, `err_again`, `err_acces`, `err_exist`, `err_inval`, `err_rofs`, `err_overflow`, `err_inprogress`) and `err_name(code)` formatter, used consistently across `src/`.
+- **SQL comments, scientific notation & numeric literal polish (`src/sql_lexer.bend`, `src/sql_real.bend`, `src/sql_parse.bend`, `src/sql_where.bend`):**
+  - Added `-- ...` single-line comments and `/* ... */` block comments (rejecting unterminated `/*` cleanly and preserving comment-like text inside `'...'` and `"..."`).
+  - Added scientific notation (`1e5`, `1E5`, `1.5e-3`, `2.5E+4`), leading/trailing dot decimals (`.5`, `1.`), and unary `+` (`+1`, `+1.5`, `+1e3`) across `SELECT`, `WHERE`, `VALUES`, `INSERT`, and `UPDATE`, with bit-exact IEEE-754 binary64 and binary32 round-to-nearest-ties-to-even and clean rejection of malformed exponents (`1e`, `1e+`, `1e-`) and finite overflow (`1e400`, `1e40::FLOAT`).
+- **Full `CREATE [TEMP] TABLE` column types (`src/catalog.bend`, `src/catalog_rows.bend`, `src/sql_values.bend`, `src/sql_parse.bend`):**
+  - Supported all 13 Bend-Arrow types and common SQL aliases directly in `CREATE [TEMP] TABLE` and `::TYPE` casts: `TINYINT`, `SMALLINT`, `INT`/`INTEGER`, `BIGINT`, `UTINYINT`, `USMALLINT`, `UINTEGER`/`UINT`, `UBIGINT`, `FLOAT`/`REAL`, `DOUBLE`, `VARCHAR`/`TEXT`, `BOOLEAN`/`BOOL`, and `BLOB`/`BYTEA`.
+  - Added schema-aware uncast numeric literal parsing in `INSERT INTO ... VALUES (...)` and `UPDATE ... SET ...` plus lossless unsigned integer widening (`UTINYINT` -> `USMALLINT` -> `UINTEGER` -> `UBIGINT`), round-tripping seamlessly through `.benddb`, Arrow IPC, and Parquet.
 
 ## [0.1.0] - 2026-12-05
 

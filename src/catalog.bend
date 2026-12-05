@@ -38,28 +38,18 @@ def add(c: Catalog, +name: String, table: T.Table, temp: Bool) -> L.Checked(Cata
   valid = Bool.not(String.is_empty(name) || contains_upper(stored, upper) || contains_upper(local, upper))
   add_valid(valid, stored, local, name, table, temp)
 
-def sql_type_bool(is_bool: Bool) -> L.Checked(String):
-  match is_bool:
-    case True{}: Done{"BOOLEAN"}
+def canonical_types() -> List<&2, String>:
+  ["TINYINT", "SMALLINT", "INTEGER", "BIGINT", "UTINYINT", "USMALLINT",
+   "UINTEGER", "UBIGINT", "FLOAT", "DOUBLE", "VARCHAR", "BOOLEAN", "BLOB"]
+
+def sql_type_ok(ok: Bool, kind: String) -> L.Checked(String):
+  match ok:
+    case True{}: Done{kind}
     case False{}: L.error(String, "unsupported CREATE TABLE column type")
 
-def sql_type_varchar(is_v: Bool, upper: String) -> L.Checked(String):
-  match is_v:
-    case True{}: Done{"VARCHAR"}
-    case False{}: sql_type_bool(String.eq(upper, "BOOLEAN"))
-
-def sql_type_bigint(is_b: Bool, +upper: String) -> L.Checked(String):
-  match is_b:
-    case True{}: Done{"BIGINT"}
-    case False{}: sql_type_varchar(String.eq(upper, "VARCHAR"), upper)
-
-def sql_type_int(is_i: Bool, +upper: String) -> L.Checked(String):
-  match is_i:
-    case True{}: Done{"INTEGER"}
-    case False{}: sql_type_bigint(String.eq(upper, "BIGINT"), upper)
-
-def sql_type(+upper: String) -> L.Checked(String):
-  sql_type_int(String.eq(upper, "INT") || String.eq(upper, "INTEGER"), upper)
+def sql_type(upper: String) -> L.Checked(String):
+  +kind = P.canonical_type(upper)
+  sql_type_ok(List.contains(~String, ~String.eq, canonical_types, kind), kind)
 
 def unique_upper(cols: List<&2, T.Column>, +upper: String) -> Bool:
   match cols:
@@ -114,30 +104,63 @@ def create(tokens: L.Tokens, catalog: Catalog, temp: Bool, external: Entries) ->
     case L.Name{name} <> rest: create_body(rest, name, catalog, temp, external)
     case _: L.error(Catalog, "expected CREATE TABLE name (...) or AS SELECT")
 
-def compatible(cols: List<&2, T.Column>, row: V.Literals) -> Bool:
-  match cols row:
-    case Nil{} Nil{}: True{}
-    case Con{T.Column{_, t}, cs} Con{P.Lit{_, s, _}, vs}: M.compatible_type(t, s) && compatible(cs, vs)
-    case _ _: False{}
+def checked_value_cell(target: String, lit: P.Literal) -> L.Checked(T.Cell):
+  P.Lit{cell, kind, _} = lit
+  P.expect(T.Cell, M.compatible_type(target, kind), cell, "VALUES row disagrees with table schema")
 
-def valid_rows(rows: V.Rows, +cols: List<&2, T.Column>) -> Bool:
+def parse_uncast_value(use_target: Bool, +target: String, tokens: L.Tokens) -> L.Checked(T.Cell):
+  match use_target:
+    case True{}:
+      do L.Checked<T.Cell>:
+        e : P.Expr <- P.cast_expr(tokens, target)
+        lit : P.Literal <- P.literal_from_expr(e)
+        checked_value_cell(target, lit)
+    case False{}:
+      do L.Checked<T.Cell>:
+        lit : P.Literal <- P.literal(tokens)
+        checked_value_cell(target, lit)
+
+def parse_value_split(s: P.Split, +target: String, +tokens: L.Tokens) -> L.Checked(T.Cell):
+  P.BeforeAfter{_, has_cast, _} = s
+  match has_cast:
+    case True{}:
+      do L.Checked<T.Cell>:
+        lit : P.Literal <- P.typed_literal(tokens)
+        checked_value_cell(target, lit)
+    case False{}:
+      parse_uncast_value(P.target_numeric_kind(target) && P.is_numeric_tokens(tokens), target, tokens)
+
+def parse_value_cell(target: String, +tokens: L.Tokens) -> L.Checked(T.Cell):
+  parse_value_split(P.split(tokens, L.Symbol{58}), target, tokens)
+
+def parse_value_row(cols: List<&2, T.Column>, row: V.RawRow) -> L.Checked(M.Row):
+  match cols row:
+    case Nil{} Nil{}: Done{Nil{}}
+    case T.Column{_, target} <> cs toks <> ts:
+      do L.Checked<M.Row>:
+        cell : T.Cell <- parse_value_cell(target, toks)
+        rest : M.Row <- parse_value_row(cs, ts)
+        return cell <> rest
+    case _ _: L.error(M.Row, "VALUES row disagrees with table schema")
+
+def parse_value_rows_go(rows: V.RawRows, +cols: List<&2, T.Column>, acc: T.Rows) -> L.Checked(T.Rows):
   match rows:
-    case Nil{}: True{}
-    case row <> t: compatible(cols, row) && valid_rows(t, cols)
+    case Nil{}: Done{List.reverse(&2, M.Row, acc)}
+    case row <> tail:
+      do L.Checked<T.Rows>:
+        cells : M.Row <- parse_value_row(cols, row)
+        parse_value_rows_go(tail, cols, cells <> acc)
 
 def append_rows(added: T.Rows, rows: T.Rows) -> T.Rows:
   match added:
     case Nil{}: rows
     case extra: List.reverse.go(&2, List<&2, T.Cell>, List.reverse(&2, List<&2, T.Cell>, rows), extra)
 
-def insert_rows_checked(ok: Bool, cols: List<&2, T.Column>, rows: T.Rows, values: V.Rows) -> L.Checked(T.Table):
-  match ok:
-    case False{}: L.error(T.Table, "VALUES row disagrees with table schema")
-    case True{}: Done{T.Table{cols, append_rows(V.table_rows(values), rows)}}
-
-def insert_rows(table: T.Table, +values: V.Rows) -> L.Checked(T.Table):
+def insert_rows(table: T.Table, values: V.RawRows) -> L.Checked(T.Table):
   T.Table{+cols, rows} = table
-  insert_rows_checked(valid_rows(values, cols), cols, rows, values)
+  do L.Checked<T.Table>:
+    added : T.Rows <- parse_value_rows_go(values, cols, Nil{})
+    return T.Table{cols, append_rows(added, rows)}
 
 # A SELECT supplies one schema for every row, including an empty result.
 def compatible_columns(target: List<&2, T.Column>, source: List<&2, T.Column>) -> Bool:
@@ -147,7 +170,7 @@ def compatible_columns(target: List<&2, T.Column>, source: List<&2, T.Column>) -
     case _ _: False{}
 
 type Change is Data:
-  AddValues{values: V.Rows}
+  AddValues{values: V.RawRows}
   AddSelection{source: T.Table}
   Drop{}
   ModifyRows{operation: M.Operation, condition: Maybe<&2, L.Tokens>}
@@ -235,7 +258,7 @@ def alter(c: Catalog, name: String, +change: Change, optional: Bool) -> L.Checke
 
 def insert(c: Catalog, name: String, tokens: L.Tokens) -> L.Checked(Edit):
   do L.Checked<Edit>:
-    rows : V.Rows <- V.parse_rows(tokens)
+    rows : V.RawRows <- V.parse_raw_rows(tokens)
     alter(c, name, AddValues{rows}, False{})
 
 def drop_exists(is_exists: Bool, tail: L.Tokens, c: Catalog) -> L.Checked(Edit):

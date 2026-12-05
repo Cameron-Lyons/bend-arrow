@@ -71,6 +71,19 @@ def check_interruptions(suffix: F.Bytes, +reversed: F.Bytes, +first: F.Bytes, +n
         assert(payload(inspect(List.concat(&2, U32, [first, prefix, next]), b), 2, 255), "partial append prevented the next commit")
         check_interruptions(rest, h <> reversed, first, next, a, b)
 
+def check_checkpoint_scan() -> IO(Unit):
+  +a : S.Id = S.Id{11, 22}
+  +b : S.Id = S.Id{33, 44}
+  +cp = S.checkpoint(5, a, [255])
+  +next = S.record(5, b, [254])
+  +stale = S.record(1, b, [10])
+  +stray_cp = S.checkpoint(99, b, [20])
+  do IO<Unit>:
+    assert(payload(inspect(cp, a), 5, 255), "BDB3 checkpoint failed to set target revision")
+    assert(payload(inspect(List.append(&2, U32, cp, next), b), 6, 254), "BDB2 append after BDB3 checkpoint failed")
+    assert(payload(inspect(List.concat(&2, U32, [cp, stale, stray_cp, next]), b), 6, 254), "stale BDB2 or stray BDB3 corrupted checkpoint scan")
+    assert(empty_scan(inspect(bad_checksum(cp), a)), "bad BDB3 checksum was accepted")
+
 def check_scan() -> IO(Unit):
   +a : S.Id = S.Id{10, 20}
   +b : S.Id = S.Id{30, 40}
@@ -90,6 +103,7 @@ def check_scan() -> IO(Unit):
     assert(empty_scan(inspect(List.concat(&2, U32, [incomplete(first), [255, 2, 254, 3, 254]]), a)), "two interrupted first appends prevented recovery")
     assert(failed(inspect([255, 216, 255, 224, 32], a)), "accepted a foreign binary file")
     assert(failed(inspect([68, 117, 99, 107], a)), "accepted an unrelated file")
+    check_checkpoint_scan()
 
 def saved(c: S.Commit) -> Bool:
   match c:
@@ -130,6 +144,11 @@ def check_session(+path: String, nonce: S.Id) -> IO(Unit):
     step : DB.Step <- DB.execute("COMMIT", pending)
     assert(confirmed(step), "session failed to confirm already-written autocommit")
 
+def compacted_ok(r: F.Outcome(S.Snapshot)) -> Bool:
+  match r:
+    case Done{S.Snapshot{rev, Nil{}}}: U32.is_ge(rev, 2)
+    case _: False{}
+
 def retry(+path: String) -> IO(Unit):
   +nonce : S.Id = S.Id{42, 2026}
   do IO<Unit>:
@@ -140,6 +159,10 @@ def retry(+path: String) -> IO(Unit):
     r : F.Outcome(S.Snapshot) <- S.load(path)
     assert(stayed(r), "retry appended a second revision")
     check_session(path, nonce)
+    comp : F.Outcome(S.Snapshot) <- S.compact(path, Nil{})
+    assert(compacted_ok(comp), "Store.compact did not advance revision")
+    reloaded : F.Outcome(S.Snapshot) <- S.load(path)
+    assert(compacted_ok(reloaded), "Store.load failed after Store.compact")
 
 def run(xs: List<String>) -> IO(Unit):
   match xs:

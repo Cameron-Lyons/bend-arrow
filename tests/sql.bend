@@ -430,6 +430,138 @@ def check_numeric_and_errors() -> IO(Unit):
     assert(fails("select * from (values ('a'), (2)) as t(v)"), "incompatible VALUES types accepted")
     assert(fails("select 'unterminated"), "unterminated SQL string accepted")
 
+def double_eq(c: T.Cell, hi: U32, lo: U32) -> Bool:
+  match c:
+    case T.Double{h, l}: U32.is_eq(h, hi) && U32.is_eq(l, lo)
+    case _: False{}
+
+def float_bits_eq(c: T.Cell, want: U32) -> Bool:
+  match c:
+    case T.Float{f}: U32.is_eq(F32.bits(f), want)
+    case _: False{}
+
+def comment_strings(t: T.Table) -> Bool:
+  match t:
+    case T.Table{_, (a <> b <> Nil{}) <> Nil{}}:
+      utf8_eq(a, "-- not a comment") && utf8_eq(b, "/* also not */")
+    case _: False{}
+
+def check_comments() -> IO(Unit):
+  do IO<Unit>:
+    c1 : T.Table <- checked("-- leading line comment\nSELECT 1 -- trailing to EOF")
+    assert(ordered_ids(c1, [1]), "line comment failed")
+    c2 : T.Table <- checked("/* lead */ SELECT /* mid */ 42 /* tail */")
+    assert(ordered_ids(c2, [42]), "block comment failed")
+    c3 : T.Table <- checked("SELECT/*adj*/7/**/FROM (VALUES (7)) AS t(x)--eof")
+    assert(ordered_ids(c3, [7]), "adjacent block/line comments failed")
+    c4 : T.Table <- checked("SELECT /* ** */ 5")
+    assert(ordered_ids(c4, [5]), "multi-star block comment failed")
+    c5 : T.Table <- checked("SELECT '-- not a comment', '/* also not */'")
+    assert(comment_strings(c5), "comments inside string literals were stripped")
+    c6 : T.Table <- checked("SELECT \"a--b\" FROM (VALUES (9)) AS t(\"a--b\")")
+    assert(ordered_ids(c6, [9]), "comment inside quoted identifier was stripped")
+    assert(fails("SELECT /* unterminated"), "unterminated block comment accepted")
+    assert(fails("SELECT /* star *"), "unterminated block comment ending with star accepted")
+    assert(fails("/* only open"), "bare unterminated block comment accepted")
+
+def sci_row_a(t: T.Table) -> Bool:
+  match t:
+    case T.Table{cols, [a, b, c, d, e, f] <> Nil{}}:
+      col_types_eq(cols, ["DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE"])
+        && double_eq(a, 1090021888, 0)
+        && double_eq(b, 1090021888, 0)
+        && double_eq(c, 1062769524, 3161095930)
+        && double_eq(d, 1087924736, 0)
+        && double_eq(e, 1071644672, 0)
+        && double_eq(f, 1072693248, 0)
+    case _: False{}
+
+def sci_row_b(t: T.Table) -> Bool:
+  match t:
+    case T.Table{cols, [a, b, c, d, e, f] <> Nil{}}:
+      col_types_eq(cols, ["INTEGER", "DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE", "DOUBLE"])
+        && signed_eq(a, 0, 1)
+        && double_eq(b, 1073217536, 0)
+        && double_eq(c, 1083129856, 0)
+        && double_eq(d, 3219128320, 0)
+        && double_eq(e, 3220176896, 0)
+        && double_eq(f, 3210253172, 3161095930)
+    case _: False{}
+
+def sci_extremes(t: T.Table) -> Bool:
+  match t:
+    case T.Table{_, [a, b, c, d, e, f] <> Nil{}}:
+      double_eq(a, 0, 1)
+        && double_eq(b, 2146435071, 4294967295)
+        && double_eq(c, 0, 0)
+        && double_eq(d, 2147483648, 0)
+        && double_eq(e, 0, 0)
+        && double_eq(f, 2147483648, 0)
+    case _: False{}
+
+def sci_floats(t: T.Table) -> Bool:
+  match t:
+    case T.Table{cols, [a, b, c, d, e, f] <> Nil{}}:
+      col_types_eq(cols, ["FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT", "FLOAT"])
+        && float_bits_eq(a, 1203982336)
+        && float_bits_eq(b, 985963430)
+        && float_bits_eq(c, 1056964608)
+        && float_bits_eq(d, 1065353216)
+        && float_bits_eq(e, 1)
+        && float_bits_eq(f, 2139095039)
+    case _: False{}
+
+def check_scientific_values() -> IO(Unit):
+  do IO<Unit>:
+    a : T.Table <- checked("SELECT 1e5, 1E5, 1.5e-3, 2.5E+4, .5, 1.")
+    assert(sci_row_a(a), "scientific or dot-edge DOUBLE literals mismatch")
+    b : T.Table <- checked("SELECT +1, +1.5, +1e3, -.5, -1., -1.5e-3")
+    assert(sci_row_b(b), "unary + or negative scientific/dot literals mismatch")
+    ex : T.Table <- checked("SELECT 5e-324, 1.7976931348623157e308, 0e99999, -0e5, 1e-400, -1e-400")
+    assert(sci_extremes(ex), "extreme subnormal/max/underflow DOUBLE literals mismatch")
+    fl : T.Table <- checked("SELECT 1e5::FLOAT, 1.5e-3::FLOAT, .5::FLOAT, 1.::FLOAT, 1.4e-45::FLOAT, 3.4028235e38::FLOAT")
+    assert(sci_floats(fl), "scientific or dot-edge FLOAT literals mismatch")
+
+def check_scientific_where() -> IO(Unit):
+  do IO<Unit>:
+    w1 : T.Table <- checked("SELECT id FROM (VALUES (1, .5), (2, 1.5e-3), (3, 1.), (4, 1e5), (5, +2.5E+4)) AS t(id, x) WHERE x >= 1.5e-3 AND x <= +2.5E+4 ORDER BY id")
+    assert(ordered_ids(w1, [1, 2, 3, 5]), "scientific/dot WHERE/VALUES filtering failed")
+    w2 : T.Table <- checked("SELECT id FROM (VALUES (1, +1), (2, +2)) AS t(id, n) WHERE n = +2")
+    assert(ordered_ids(w2, [2]), "unary + integer WHERE/VALUES failed")
+    w3 : T.Table <- checked("SELECT id FROM (VALUES (1, 1.5e-3::FLOAT), (2, 2.5E+4::FLOAT)) AS t(id, x) WHERE x = 1.5e-3")
+    assert(ordered_ids(w3, [1]), "scientific FLOAT WHERE comparison failed")
+    w4 : T.Table <- checked("SELECT count(*) FROM (VALUES (10::UTINYINT), (200::UTINYINT)) AS t(u) WHERE u < +256 AND u > +50")
+    assert(ordered_ids(w4, [1]), "unary + unsigned WHERE comparison failed")
+
+def check_scientific_errors_a() -> IO(Unit):
+  do IO<Unit>:
+    assert(fails("SELECT 1e"), "malformed 1e accepted")
+    assert(fails("SELECT 1E"), "malformed 1E accepted")
+    assert(fails("SELECT 1e+"), "malformed 1e+ accepted")
+    assert(fails("SELECT 1e-"), "malformed 1e- accepted")
+    assert(fails("SELECT 1.5e+"), "malformed 1.5e+ accepted")
+    assert(fails("SELECT .5e"), "malformed .5e accepted")
+    assert(fails("SELECT 1.e"), "malformed 1.e accepted")
+    assert(fails("SELECT 1e--3"), "malformed 1e--3 accepted")
+
+def check_scientific_errors_b() -> IO(Unit):
+  do IO<Unit>:
+    assert(fails("SELECT 1e400"), "overflowing 1e400 accepted")
+    assert(fails("SELECT 1.8e308"), "overflowing 1.8e308 accepted")
+    assert(fails("SELECT 1e40::FLOAT"), "overflowing FLOAT 1e40 accepted")
+    assert(fails("SELECT 3.5e38::FLOAT"), "overflowing FLOAT 3.5e38 accepted")
+    assert(fails("SELECT 1e5::INTEGER"), "scientific INTEGER cast accepted")
+    assert(fails("SELECT +. "), "standalone +. accepted")
+    assert(fails("SELECT ++1"), "double unary ++ accepted")
+    assert(fails("SELECT +'abc'"), "unary + on string accepted")
+
+def check_scientific() -> IO(Unit):
+  do IO<Unit>:
+    check_scientific_values()
+    check_scientific_where()
+    check_scientific_errors_a()
+    check_scientific_errors_b()
+
 def main() -> IO(Unit):
   do IO<Unit>:
     check_core_queries()
@@ -441,4 +573,6 @@ def main() -> IO(Unit):
     check_projection_and_constants()
     check_casts_and_limits()
     check_nan_order_and_filter()
+    check_comments()
+    check_scientific()
     IO.print("SQL queries passed")

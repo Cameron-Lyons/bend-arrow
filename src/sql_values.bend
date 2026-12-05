@@ -41,6 +41,49 @@ def parse_rows_go(tokens: L.Tokens, state: L.Checked(RowParse)) -> L.Checked(Row
 def parse_rows(tokens: L.Tokens) -> L.Checked(Rows):
   parse_rows_go(tokens, Done{NeedOpen{Nil{}}})
 
+def RawRow() -> Data:
+  List<&2, L.Tokens>
+
+def RawRows() -> Data:
+  List<&2, RawRow>
+
+type RawRowParse is Data:
+  RawNeedOpen{rows: RawRows}
+  RawInRow{current: L.Tokens, cells: RawRow, rows: RawRows}
+  RawAfterClose{rows: RawRows}
+
+def raw_nonempty(cur: L.Tokens) -> L.Checked(L.Tokens):
+  match cur:
+    case Nil{}: L.error(L.Tokens, "expected an integer, string, boolean, or NULL literal")
+    case ts: Done{List.reverse(&2, L.Token, ts)}
+
+def raw_row_token(state: RawRowParse, tok: L.Token) -> L.Checked(RawRowParse):
+  match state tok:
+    case RawNeedOpen{rows} L.Symbol{40}: Done{RawInRow{Nil{}, Nil{}, rows}}
+    case RawNeedOpen{_} _: L.error(RawRowParse, "expected parenthesized VALUES row")
+    case RawInRow{cur, cells, rows} L.Symbol{44}:
+      do L.Checked<RawRowParse>:
+        v : L.Tokens <- raw_nonempty(cur)
+        return RawInRow{Nil{}, v <> cells, rows}
+    case RawInRow{cur, cells, rows} L.Symbol{41}:
+      do L.Checked<RawRowParse>:
+        v : L.Tokens <- raw_nonempty(cur)
+        return RawAfterClose{List.reverse(&2, L.Tokens, v <> cells) <> rows}
+    case RawInRow{cur, cells, rows} t: Done{RawInRow{t <> cur, cells, rows}}
+    case RawAfterClose{rows} L.Symbol{44}: Done{RawNeedOpen{rows}}
+    case RawAfterClose{_} _: L.error(RawRowParse, "expected comma or end after VALUES row")
+
+def parse_raw_rows_go(tokens: L.Tokens, state: L.Checked(RawRowParse)) -> L.Checked(RawRows):
+  match tokens state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{RawAfterClose{rows}}: Done{List.reverse(&2, RawRow, rows)}
+    case Nil{} Done{RawNeedOpen{_}}: L.error(RawRows, "expected parenthesized VALUES row")
+    case Nil{} Done{RawInRow{_, _, _}}: L.error(RawRows, "expected comma or end after VALUES row")
+    case tok <> tail Done{st}: parse_raw_rows_go(tail, raw_row_token(st, tok))
+
+def parse_raw_rows(tokens: L.Tokens) -> L.Checked(RawRows):
+  parse_raw_rows_go(tokens, Done{RawNeedOpen{Nil{}}})
+
 def drop_close(reversed: L.Tokens) -> L.Checked(L.Tokens):
   match reversed:
     case L.Symbol{41} <> t: Done{List.reverse(&2, L.Token, t)}
@@ -66,15 +109,20 @@ def columns(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
 def integer_kind(+kind: String) -> Bool:
   String.eq(kind, "TINYINT") || String.eq(kind, "SMALLINT") || String.eq(kind, "INTEGER") || String.eq(kind, "INT") || String.eq(kind, "BIGINT")
 
-def merge_int(ok: Bool) -> L.Checked(String):
+def merge_unsigned(ok: Bool) -> L.Checked(String):
   match ok:
-    case True{}: Done{"BIGINT"}
+    case True{}: Done{"UBIGINT"}
     case False{}: L.error(String, "incompatible types in VALUES column")
 
-def merge_null_kind(is_null: Bool, prior: String, kind: String) -> L.Checked(String):
+def merge_int(ok: Bool, prior: String, kind: String) -> L.Checked(String):
+  match ok:
+    case True{}: Done{"BIGINT"}
+    case False{}: merge_unsigned(P.unsigned_kind(prior) && P.unsigned_kind(kind))
+
+def merge_null_kind(is_null: Bool, +prior: String, +kind: String) -> L.Checked(String):
   match is_null:
     case True{}: Done{prior}
-    case False{}: merge_int(integer_kind(prior) && integer_kind(kind))
+    case False{}: merge_int(integer_kind(prior) && integer_kind(kind), prior, kind)
 
 def merge_same(same: Bool, prior: String, +kind: String) -> L.Checked(String):
   match same:

@@ -6,7 +6,7 @@ import ./sql_where.bend as W
 import ./table.bend as T
 
 def compatible_type(+target: String, +source: String) -> Bool:
-  String.eq(source, "NULL") || String.eq(target, source) || P.signed_widens(source, target)
+  String.eq(source, "NULL") || String.eq(target, source) || P.signed_widens(source, target) || P.unsigned_widens(source, target)
 
 type Operation is Data:
   Delete{}
@@ -50,14 +50,34 @@ def add_assignment(ref: E.ColumnRef, output: E.Output, plan: Assignments) -> L.C
     _ : Unit <- P.expect(Unit, compatible_type(target, source), Unit{}, "SET value disagrees with column type")
     assign(i, value, plan)
 
+def lit_output(lit: P.Literal) -> E.Output:
+  P.Lit{cell, kind, label} = lit
+  E.Out{E.Fixed{cell}, T.Column{label, kind}}
+
+def bind_assignment_expr(use_target: Bool, target: String, expr: L.Tokens, cols: List<&2, T.Column>) -> L.Checked(E.Output):
+  match use_target:
+    case True{}:
+      do L.Checked<E.Output>:
+        e : P.Expr <- P.cast_expr(expr, target)
+        lit : P.Literal <- P.literal_from_expr(e)
+        return lit_output(lit)
+    case False{}:
+      do L.Checked<E.Output>:
+        item : P.Item <- P.item(expr)
+        bind_value(item, cols)
+
+def bind_for_ref(ref: E.ColumnRef, +expr: L.Tokens, cols: List<&2, T.Column>, plan: Assignments) -> L.Checked(Assignments):
+  E.Ref{i, name, +target} = ref
+  do L.Checked<Assignments>:
+    output : E.Output <- bind_assignment_expr(P.target_numeric_kind(target) && P.is_numeric_tokens(expr), target, expr, cols)
+    add_assignment(E.Ref{i, name, target}, output, plan)
+
 def assignment(tokens: L.Tokens, +cols: List<&2, T.Column>, plan: Assignments) -> L.Checked(Assignments):
   match tokens:
     case L.Name{name} <> L.Symbol{61} <> expr:
       do L.Checked<Assignments>:
         ref : E.ColumnRef <- E.find(cols, name, 0n)
-        item : P.Item <- P.item(expr)
-        output : E.Output <- bind_value(item, cols)
-        add_assignment(ref, output, plan)
+        bind_for_ref(ref, expr, cols, plan)
     case _: L.error(Assignments, "expected column = value in SET")
 
 def bind_all(parts: List<&2, L.Tokens>, +cols: List<&2, T.Column>, plan: Assignments) -> L.Checked(Assignments):

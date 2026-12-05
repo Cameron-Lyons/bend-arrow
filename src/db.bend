@@ -28,10 +28,10 @@ type Step is Type:
   Step{session: Session, outcome: F.Outcome(Unit)}
 
 def error(-A: Type, text: String) -> F.Outcome(A):
-  Fail{(22, text)}
+  Fail{(T.err_inval(), text)}
 
 def closed(-A: Type) -> F.Outcome(A):
-  Fail{(9, "database connection is closed")}
+  Fail{(T.err_badf(), "database connection is closed")}
 
 def start(session: Session) -> IO(F.Outcome(Connection)):
   do IO<F.Outcome(Connection)>:
@@ -67,7 +67,7 @@ def open_fallback(readonly_err: Bool, +path: String, err: U32 & String) -> IO(F.
 
 def open_path(+path: String, opened: F.Outcome(File)) -> IO(F.Outcome(Connection)):
   match opened:
-    case Fail{Tuple{+code, msg}}: open_fallback(U32.is_eq(code, 13) || U32.is_eq(code, 30), path, (code, msg))
+    case Fail{Tuple{+code, msg}}: open_fallback(U32.is_eq(code, T.err_acces()) || U32.is_eq(code, T.err_rofs()), path, (code, msg))
     case Done{f}:
       do IO<F.Outcome(Connection)>:
         File.close(f)
@@ -114,7 +114,7 @@ def from_source(source: Maybe<&2, String>, tokens: Lexer.Tokens, tables: C.Entri
     case Some{path}: query_file(path, tokens, tables)
 
 def awaiting(-A: Type) -> F.Outcome(A):
-  Fail{(115, "commit outcome is unknown; retry COMMIT on this connection")}
+  Fail{(T.err_inprogress(), "commit outcome is unknown; retry COMMIT on this connection")}
 
 def query_ready(tokens: F.Outcome(Lexer.Tokens), r: F.Outcome(Session)) -> IO(F.Outcome(T.Table)):
   match tokens r:
@@ -170,11 +170,11 @@ def unwritten_session(explicit: Bool, path: String, rev: U32, next: C.Catalog, b
 def committed(status: Store.Commit, path: String, rev: U32, next: C.Catalog, before: C.Catalog, explicit: Bool) -> Step:
   match status:
     case Store.Saved{}: success(Session{Some{path}, U32.inc(rev), next, None{}})
-    case Store.Conflict{}: Step{Session{Some{path}, rev, before, None{}}, Fail{(11, "transaction conflict: the database changed")}}
+    case Store.Conflict{}: Step{Session{Some{path}, rev, before, None{}}, Fail{(T.err_again(), "transaction conflict: the database changed")}}
     case Store.Unwritten{err}: Step{unwritten_session(explicit, path, rev, next, before), Fail{err}}
     case Store.Uncertain{id, why}:
       state : Session = Session{Some{path}, rev, next, Some{AwaitingCommit{before, id, explicit}}}
-      Step{state, Fail{(115, "commit outcome is unknown; retry COMMIT on this connection: " ++ why)}}
+      Step{state, Fail{(T.err_inprogress(), "commit outcome is unknown; retry COMMIT on this connection: " ++ why)}}
 
 def persist(path: Maybe<&2, String>, +rev: U32, +next: C.Catalog, before: C.Catalog, explicit: Bool, dirty: Bool) -> IO(Step):
   match path dirty:
@@ -241,20 +241,40 @@ def execute_source(src: Maybe<&2, String>, tokens: Lexer.Tokens, +s: Session) ->
         bytes : F.Outcome(F.Bytes) <- F.read(path)
         file_command(file_table(bytes), tokens, s, path)
 
+def vacuum_result(r: F.Outcome(U32), path: String, entries: C.Entries, local: C.Entries, fallback: Session) -> Step:
+  match r:
+    case Fail{err}: Step{fallback, Fail{err}}
+    case Done{next_rev}: success(Session{Some{path}, next_rev, C.Catalog{entries, local}, None{}})
+
+def vacuum_session(+s: Session) -> IO(Step):
+  match s:
+    case Session{_, _, _, Some{AwaitingCommit{_, _, _}}}: IO.pure(Step, Step{s, awaiting(Unit)})
+    case Session{_, _, _, Some{Transaction{_, _}}}: failed(s, "VACUUM cannot run inside a transaction")
+    case Session{None{}, _, _, None{}}: done(s)
+    case Session{Some{+path}, +rev, C.Catalog{+entries, +local}, None{}}:
+      do IO<Step>:
+        r : F.Outcome(U32) <- Store.compact_at(path, rev, entries)
+        return vacuum_result(r, path, entries, local, Session{Some{path}, rev, C.Catalog{entries, local}, None{}})
+
 def single_keyword(ts: Lexer.Tokens) -> Maybe<&2, String>:
   match ts:
     case Lexer.Keyword{kw} <> Nil{}: Some{kw}
     case _: None{}
 
-def run_rollback(is_rb: Bool, +tokens: Lexer.Tokens, s: Session) -> IO(Step):
-  match is_rb:
-    case True{}: finish(s, False{})
+def run_vacuum(is_vac: Bool, +tokens: Lexer.Tokens, s: Session) -> IO(Step):
+  match is_vac:
+    case True{}: vacuum_session(s)
     case False{}: execute_source(SQL.file_path(tokens), tokens, s)
 
-def run_begin(is_begin: Bool, kw: String, tokens: Lexer.Tokens, s: Session) -> IO(Step):
+def run_rollback(is_rb: Bool, kw: String, +tokens: Lexer.Tokens, s: Session) -> IO(Step):
+  match is_rb:
+    case True{}: finish(s, False{})
+    case False{}: run_vacuum(String.eq(kw, "VACUUM"), tokens, s)
+
+def run_begin(is_begin: Bool, +kw: String, tokens: Lexer.Tokens, s: Session) -> IO(Step):
   match is_begin:
     case True{}: begin(s)
-    case False{}: run_rollback(String.eq(kw, "ROLLBACK"), tokens, s)
+    case False{}: run_rollback(String.eq(kw, "ROLLBACK"), kw, tokens, s)
 
 def run_command(kw: Maybe<&2, String>, +tokens: Lexer.Tokens, s: Session) -> IO(Step):
   match kw:
@@ -350,6 +370,9 @@ def mutate(db: Connection, action: Session -> IO(Step)) -> IO(F.Outcome(Unit)):
 
 def exec(db: Connection, sql: String) -> IO(F.Outcome(Unit)):
   mutate(db, s => execute(sql, s))
+
+def vacuum(db: Connection) -> IO(F.Outcome(Unit)):
+  mutate(db, s => fresh_action(s, state => vacuum_session(state)))
 
 def register(db: Connection, name: String, t: T.Table) -> IO(F.Outcome(Unit)):
   mutate(db, s => fresh_action(s, state => imported(name, t, state)))

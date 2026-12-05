@@ -8,4 +8,4 @@ import ./src/store.bend as Store
 import ./src/catalog.bend as Catalog
 
 def version() -> String:
-  "0.1.0"
+  "0.2.0"

@@ -1,4 +1,5 @@
 import Base
+import ./table.bend as T
 
 def Bytes() -> Data:
   List<&2, U32>
@@ -21,7 +22,7 @@ def read_bounded(file: File, size: U32, ok: Bool) -> IO(Outcome(Bytes)):
     case False{}:
       do IO<Outcome(Bytes)>:
         File.close(file)
-        return Fail{(75, "file exceeds the supported 2 GiB read size")}
+        return Fail{(T.err_overflow(), "file exceeds the supported 2 GiB read size")}
 
 def read_sized(file: File, size: Outcome(U32)) -> IO(Outcome(Bytes)):
   match size:

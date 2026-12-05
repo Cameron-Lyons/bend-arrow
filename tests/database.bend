@@ -1,6 +1,8 @@
 import Base
 import ../src/db.bend as DB
 import ../src/table.bend as T
+import ../src/arrow.bend as Arrow
+import ../src/parquet.bend as Parquet
 
 def expect_equal(ok: Bool) -> IO(Unit):
   match ok:
@@ -207,6 +209,10 @@ def check_readonly(+ro_path: String) -> IO(Unit):
     counted(r, "SELECT count(*) FROM ro_tmp", 2)
     denied : Result<&1, &1, U32 & String, Unit> <- DB.exec(r, "INSERT INTO ro_items VALUES (9)")
     expect_eacces(denied)
+    vac_sql : Result<&1, &1, U32 & String, Unit> <- DB.exec(r, "VACUUM")
+    expect_eacces(vac_sql)
+    vac_api : Result<&1, &1, U32 & String, Unit> <- DB.vacuum(r)
+    expect_eacces(vac_api)
     IO.try(Unit, DB.close(r))
     c2 : Result<&1, &1, U32 & String, U32 & (String & String)> <- Process.run("chmod", ["0644", ro_path], "", 4096, 5000)
     expect_chmod_ok(c2)
@@ -267,11 +273,201 @@ def check_memory() -> IO(Unit):
     +m1 : DB.Connection <- IO.try(DB.Connection, DB.open(":memory:"))
     +m2 : DB.Connection <- IO.try(DB.Connection, DB.open(":memory:"))
     IO.try(Unit, DB.exec(m1, "CREATE TABLE mem_only(n INT); INSERT INTO mem_only VALUES (5), (6)"))
+    IO.try(Unit, DB.exec(m1, "VACUUM"))
+    IO.try(Unit, DB.vacuum(m1))
     counted(m1, "SELECT sum(n) FROM mem_only", 11)
     hidden2 : Result<&1, &1, (U32 & String), T.Table> <- DB.query(m2, "SELECT * FROM mem_only")
     expect_failure(hidden2, ":memory: table visible in another :memory: connection")
     IO.try(Unit, DB.close(m1))
     IO.try(Unit, DB.close(m2))
+
+def read_file_size(pair: File & Result<&1, &1, U32 & String, U32>) -> IO(U32):
+  (f, res) = pair
+  do IO<U32>:
+    File.close(f)
+    IO.try(U32, IO.pure(Result<&1, &1, U32 & String, U32>, res))
+
+def file_size(path: String) -> IO(U32):
+  do IO<U32>:
+    f : File <- IO.try(File, File.open(path, "r"))
+    pair : File & Result<&1, &1, U32 & String, U32> <- File.size(f)
+    read_file_size(pair)
+
+def assert_ok(ok: Bool, msg: String) -> IO(Unit):
+  match ok:
+    case True{}: IO.pure(Unit, Unit{})
+    case False{}: IO.die(Unit, 1, msg)
+
+def bytes_eq(xs: List<&2, U32>, ys: List<&2, U32>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}: True{}
+    case x <> xt y <> yt: U32.is_eq(x, y) && bytes_eq(xt, yt)
+    case _ _: False{}
+
+def cell_eq(a: T.Cell, b: T.Cell) -> Bool:
+  match a b:
+    case T.Null{} T.Null{}: True{}
+    case T.Boolean{x} T.Boolean{y}: Bool.not(Bool.xor(x, y))
+    case T.Signed{ah, al} T.Signed{bh, bl}: U32.is_eq(ah, bh) && U32.is_eq(al, bl)
+    case T.Unsigned{ah, al} T.Unsigned{bh, bl}: U32.is_eq(ah, bh) && U32.is_eq(al, bl)
+    case T.Float{x} T.Float{y}: U32.is_eq(F32.bits(x), F32.bits(y))
+    case T.Double{ah, al} T.Double{bh, bl}: U32.is_eq(ah, bh) && U32.is_eq(al, bl)
+    case T.Utf8{x} T.Utf8{y}: String.eq(x, y)
+    case T.Bytes{x} T.Bytes{y}: bytes_eq(x, y)
+    case _ _: False{}
+
+def row_eq(xs: List<&2, T.Cell>, ys: List<&2, T.Cell>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}: True{}
+    case x <> xt y <> yt: cell_eq(x, y) && row_eq(xt, yt)
+    case _ _: False{}
+
+def rows_eq(xs: T.Rows, ys: T.Rows) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}: True{}
+    case x <> xt y <> yt: row_eq(x, y) && rows_eq(xt, yt)
+    case _ _: False{}
+
+def cols_eq(xs: List<&2, T.Column>, ys: List<&2, T.Column>) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}: True{}
+    case T.Column{n1, t1} <> xt T.Column{n2, t2} <> yt:
+      String.eq(n1, n2) && String.eq(t1, t2) && cols_eq(xt, yt)
+    case _ _: False{}
+
+def tables_eq(a: T.Table, b: T.Table) -> Bool:
+  T.Table{ca, ra} = a
+  T.Table{cb, rb} = b
+  cols_eq(ca, cb) && rows_eq(ra, rb)
+
+def col_types_match(cols: List<&2, T.Column>, want: List<&2, String>) -> Bool:
+  match cols want:
+    case Nil{} Nil{}: True{}
+    case T.Column{_, t} <> cs w <> ws: String.eq(t, w) && col_types_match(cs, ws)
+    case _ _: False{}
+
+def table_types_match(t: T.Table, want: List<&2, String>) -> Bool:
+  T.Table{cols, _} = t
+  col_types_match(cols, want)
+
+def insert_many(n: Nat, +db: DB.Connection) -> IO(Unit):
+  match n:
+    case 0n: IO.pure(Unit, Unit{})
+    case 1n+k:
+      do IO<Unit>:
+        IO.try(Unit, DB.exec(db, "INSERT INTO log_t VALUES (1, 'payload-entry-for-compaction-test')"))
+        insert_many(k, db)
+
+def expect_ebadf(r: Result<&1, &1, U32 & String, Unit>) -> IO(Unit):
+  match r:
+    case Fail{(9, _)}: IO.pure(Unit, Unit{})
+    case _: IO.die(Unit, 1, "expected EBADF (9) on closed connection VACUUM")
+
+def check_vacuum_core(+vac_path: String) -> IO(Unit):
+  do IO<Unit>:
+    +a : DB.Connection <- IO.try(DB.Connection, DB.open(vac_path))
+    +b : DB.Connection <- IO.try(DB.Connection, DB.open(vac_path))
+    IO.try(Unit, DB.exec(a, "CREATE TABLE log_t(n INT, note VARCHAR); CREATE TEMP TABLE keep_tmp(k INT); INSERT INTO keep_tmp VALUES (7)"))
+    insert_many(12n, a)
+    before_sql : U32 <- file_size(vac_path)
+    IO.try(Unit, DB.exec(a, "/* compact */ VACUUM;"))
+    after_sql : U32 <- file_size(vac_path)
+    assert_ok(U32.is_lt(after_sql, before_sql), "SQL VACUUM did not strictly shrink .benddb size")
+    counted(a, "SELECT count(*) FROM keep_tmp", 1)
+    counted(b, "SELECT sum(n) FROM log_t", 12)
+    IO.try(Unit, DB.exec(b, "BEGIN; INSERT INTO log_t VALUES (99, 'stale')"))
+    insert_many(6n, a)
+    before_api : U32 <- file_size(vac_path)
+    IO.try(Unit, DB.vacuum(a))
+    after_api : U32 <- file_size(vac_path)
+    assert_ok(U32.is_lt(after_api, before_api), "DB.vacuum did not strictly shrink .benddb size")
+    conflict : Result<&1, &1, U32 & String, Unit> <- DB.exec(b, "COMMIT")
+    expect_conflict(conflict)
+    IO.try(Unit, DB.exec(b, "INSERT INTO log_t VALUES (2, 'after-vacuum')"))
+    IO.try(Unit, DB.close(a))
+    IO.try(Unit, DB.close(b))
+
+def check_vacuum_errors(+vac_path: String) -> IO(Unit):
+  do IO<Unit>:
+    +c : DB.Connection <- IO.try(DB.Connection, DB.open(vac_path))
+    counted(c, "SELECT sum(n) FROM log_t", 20)
+    IO.try(Unit, DB.exec(c, "BEGIN; INSERT INTO log_t VALUES (5, 'in-tx')"))
+    invalid_command(c, "VACUUM")
+    vac_in_tx : Result<&1, &1, U32 & String, Unit> <- DB.vacuum(c)
+    expect_command_error(vac_in_tx)
+    IO.try(Unit, DB.exec(c, "ROLLBACK"))
+    counted(c, "SELECT sum(n) FROM log_t", 20)
+    IO.try(Unit, DB.close(c))
+    closed_vac : Result<&1, &1, U32 & String, Unit> <- DB.vacuum(c)
+    expect_ebadf(closed_vac)
+
+def check_vacuum(+vac_path: String) -> IO(Unit):
+  do IO<Unit>:
+    check_vacuum_core(vac_path)
+    check_vacuum_errors(vac_path)
+
+def all_types_ddl() -> String:
+  "CREATE TABLE all_t(c1 TINYINT, c2 SMALLINT, c3 INT, c4 INTEGER, c5 BIGINT, c6 UTINYINT, c7 USMALLINT, c8 UINTEGER, c9 UINT, c10 UBIGINT, c11 FLOAT, c12 REAL, c13 DOUBLE, c14 VARCHAR, c15 TEXT, c16 BOOLEAN, c17 BOOL, c18 BLOB, c19 BYTEA)"
+
+def all_types_canonical() -> List<&2, String>:
+  ["TINYINT", "SMALLINT", "INTEGER", "INTEGER", "BIGINT",
+   "UTINYINT", "USMALLINT", "UINTEGER", "UINTEGER", "UBIGINT",
+   "FLOAT", "FLOAT", "DOUBLE", "VARCHAR", "VARCHAR",
+   "BOOLEAN", "BOOLEAN", "BLOB", "BLOB"]
+
+def all_types_blob_row() -> T.Table:
+  cols : List<&2, T.Column> = [
+    T.Column{"c1", "TINYINT"}, T.Column{"c2", "SMALLINT"}, T.Column{"c3", "INTEGER"},
+    T.Column{"c4", "INTEGER"}, T.Column{"c5", "BIGINT"}, T.Column{"c6", "UTINYINT"},
+    T.Column{"c7", "USMALLINT"}, T.Column{"c8", "UINTEGER"}, T.Column{"c9", "UINTEGER"},
+    T.Column{"c10", "UBIGINT"}, T.Column{"c11", "FLOAT"}, T.Column{"c12", "FLOAT"},
+    T.Column{"c13", "DOUBLE"}, T.Column{"c14", "VARCHAR"}, T.Column{"c15", "VARCHAR"},
+    T.Column{"c16", "BOOLEAN"}, T.Column{"c17", "BOOLEAN"}, T.Column{"c18", "BLOB"},
+    T.Column{"c19", "BLOB"}]
+  row : List<&2, T.Cell> = [
+    T.int64_neg_u32(10), T.int64_from_u32(300), T.cell_i32(42),
+    T.cell_i32(99), T.cell_i64(0, 1000), T.cell_u32(250),
+    T.cell_u32(65000), T.cell_u32(400000), T.cell_u32(7),
+    T.cell_u64(1, 2), T.cell_f32(1.5), T.cell_f32(0.25),
+    T.double_from_u32(12345), T.cell_text("alpha"), T.cell_text("beta"),
+    T.cell_bool(True{}), T.cell_bool(False{}), T.cell_blob([1, 2, 3]),
+    T.cell_blob([254, 255])]
+  T.Table{cols, [row]}
+
+def check_all_types_populate(+db: DB.Connection) -> IO(Unit):
+  do IO<Unit>:
+    IO.try(Unit, DB.exec(db, all_types_ddl()))
+    IO.try(Unit, DB.exec(db, "CREATE TEMP TABLE tmp_alias(u UINT, r REAL, t TEXT, b BOOL, x BYTEA); INSERT INTO tmp_alias VALUES (9, 1.5, 'ok', true, NULL)"))
+    IO.try(Unit, DB.exec(db, "INSERT INTO all_t VALUES (-128, -32768, -100, +100, 9223372036854775807, 255, 65535, 4294967295, 7, 18446744073709551615, 1.5, 2.5e-1, 1.5e-3, 'hi', 'yo', true, false, NULL, NULL)"))
+    IO.try(Unit, DB.exec(db, "INSERT INTO all_t VALUES (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, .5, 1., 1e5, 'del', 'me', false, true, NULL, NULL)"))
+    IO.try(Unit, DB.register(db, "blob_seed", all_types_blob_row()))
+    IO.try(Unit, DB.exec(db, "INSERT INTO all_t SELECT * FROM blob_seed"))
+    IO.try(Unit, DB.exec(db, "UPDATE all_t SET c1 = 127, c6 = 200, c11 = 3.5, c13 = 1e5 WHERE c3 = -100"))
+    IO.try(Unit, DB.exec(db, "DELETE FROM all_t WHERE c3 = 3"))
+    invalid_command(db, "INSERT INTO all_t VALUES (128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 'a', 'b', true, false, NULL, NULL)")
+    invalid_command(db, "INSERT INTO all_t VALUES (0, 0, 0, 0, 0, -1, 0, 0, 0, 0, 0, 0, 0, 'a', 'b', true, false, NULL, NULL)")
+
+def check_all_types(+base: String) -> IO(Unit):
+  +db_path = base ++ ".alltypes.benddb"
+  +ipc_path = base ++ ".alltypes.arrows"
+  +pq_path = base ++ ".alltypes.parquet"
+  do IO<Unit>:
+    +db : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
+    check_all_types_populate(db)
+    +before : T.Table <- IO.try(T.Table, DB.query(db, "SELECT * FROM all_t ORDER BY c3 ASC"))
+    assert_ok(table_types_match(before, all_types_canonical()), "CREATE TABLE canonical column types mismatch")
+    IO.try(Unit, DB.vacuum(db))
+    IO.try(Unit, DB.close(db))
+    +reopened : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
+    after_db : T.Table <- IO.try(T.Table, DB.query(reopened, "SELECT * FROM all_t ORDER BY c3 ASC"))
+    IO.try(Unit, DB.close(reopened))
+    assert_ok(tables_eq(before, after_db), "all-types table changed across .benddb + VACUUM reload")
+    IO.try(Unit, Arrow.write_table(before, ipc_path))
+    after_ipc : T.Table <- IO.try(T.Table, Arrow.read_table(ipc_path))
+    assert_ok(tables_eq(before, after_ipc), "all-types table changed across Arrow IPC round-trip")
+    IO.try(Unit, Parquet.write_table(before, pq_path))
+    after_pq : T.Table <- IO.try(T.Table, Parquet.read_table(pq_path))
+    assert_ok(tables_eq(before, after_pq), "all-types table changed across Parquet round-trip")
 
 def run(args: List<String>) -> IO(Unit):
   match args:
@@ -280,6 +476,8 @@ def run(args: List<String>) -> IO(Unit):
         check_file(path)
         check_readonly(path ++ ".ro")
         check_concurrent(path ++ ".conc")
+        check_vacuum(path ++ ".vac")
+        check_all_types(path)
         check_memory()
         IO.print("Database sessions and persistence passed")
     case _: IO.die(Unit, 2, "Usage: database NEW_DATABASE_PATH")

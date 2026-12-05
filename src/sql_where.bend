@@ -46,7 +46,8 @@ def typed_operand(+kind: String, +tokens: L.Tokens, convert: Bool) -> L.Checked(
 
 def positive(tokens: L.Tokens) -> Bool:
   match tokens:
-    case L.Number{_} <> Nil{}: True{}
+    case L.Number{num} <> Nil{}: P.is_plain_int(num)
+    case L.Symbol{43} <> L.Number{num} <> Nil{}: P.is_plain_int(num)
     case _: False{}
 
 def operand_split(s: P.Split, ref: E.ColumnRef, op: Comparison, +tokens: L.Tokens) -> L.Checked(Predicate):
