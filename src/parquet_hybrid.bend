@@ -22,19 +22,16 @@ def unpack_one(n: Nat, left: U32, bs: W.Bytes, +word: U32, acc: W.Bytes) -> W.R(
         case +h <> t: unpack_one(k, 7, t, (h >> 1n : U32), (h .&. 1 : U32) <> acc)
     case 1n+k b: unpack_one(k, (b - 1 : U32), bs, (word >> 1n : U32), (word .&. 1 : U32) <> acc)
 
-def bits_go(fuel: Nat, need: U32, cursor: Bits, acc: U32, +shift: U32) -> W.R(Bits & U32):
-  match fuel need:
-    case _ 0: Done{(cursor, acc)}
-    case 0n _: W.fail(Bits & U32, "truncated packed values")
-    case 1n+k +rem:
+def bits_go(n: Nat, cursor: Bits, acc: U32, +shift: U32) -> W.R(Bits & U32):
+  match n:
+    case 0n: Done{(cursor, acc)}
+    case 1n+k:
       match cursor:
         case Bits{Nil{}, _, 0}: W.fail(Bits & U32, "truncated packed values")
-        case Bits{h <> rest, _, 0}: bits_go(k, rem, Bits{rest, h, 8}, acc, shift)
-        case Bits{bs, +word, +available}:
-          +used = U32.min(rem, available)
-          next : Bits = Bits{bs, (word >> U32.to_nat(used) : U32), (available - used : U32)}
-          value = (acc .|. ((word .&. mask(used)) << U32.to_nat(shift)) : U32)
-          bits_go(k, (rem - used : U32), next, value, (shift + used : U32))
+        case Bits{+h <> rest, _, 0}:
+          bits_go(k, Bits{rest, (h >> 1n : U32), 7}, (acc .|. ((h .&. 1) << U32.to_nat(shift)) : U32), (shift + 1 : U32))
+        case Bits{bs, +word, available}:
+          bits_go(k, Bits{bs, (word >> 1n : U32), (available - 1 : U32)}, (acc .|. ((word .&. 1) << U32.to_nat(shift)) : U32), (shift + 1 : U32))
 
 def unpack_next(pair: W.R(Bits & U32), acc: W.Bytes) -> W.R(Bits & W.Bytes):
   match pair:
@@ -46,7 +43,7 @@ def unpack_general(n: Nat, +width: U32, state: W.R(Bits & W.Bytes)) -> W.R(W.Byt
     case _ Fail{err}: Fail{err}
     case 0n Done{Tuple{_, acc}}: Done{acc}
     case 1n+k Done{Tuple{cursor, acc}}:
-      unpack_general(k, width, unpack_next(bits_go(10n, width, cursor, 0, 0), acc))
+      unpack_general(k, width, unpack_next(bits_go(U32.to_nat(width), cursor, 0, 0), acc))
 
 def unpack_branch(one: Bool, n: U32, width: U32, cursor: Bits, acc: W.Bytes) -> W.R(W.Bytes):
   match one:

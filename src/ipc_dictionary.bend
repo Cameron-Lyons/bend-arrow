@@ -29,7 +29,7 @@ type Values is Data:
   Values{count: U32, entries: Index.Index(T.Cell)}
 
 type Dictionary is Data:
-  Dictionary{kind: A.Physical, values: Maybe<&2, Values>}
+  Dictionary{kind: T.DataType, values: Maybe<&2, Values>}
 
 def Registry() -> Data:
   Map<&2, Maybe<&2, Dictionary>>
@@ -37,12 +37,12 @@ def Registry() -> Data:
 def lookup(reg: Registry, id: String) -> Maybe<&2, Dictionary>:
   Pair.snd(Registry, Maybe<&2, Dictionary>, Map.get(Maybe<&2, Dictionary>, None{}, reg, id))
 
-def declare(reg: Registry, id: String, +kind: A.Physical, existing: Maybe<&2, Dictionary>) -> F.R(Registry):
+def declare(reg: Registry, id: String, +kind: T.DataType, existing: Maybe<&2, Dictionary>) -> F.R(Registry):
   match existing:
     case None{}: Done{Map.set(&2, Maybe<&2, Dictionary>, reg, id, Some{Dictionary{kind, None{}}})}
     case Some{Dictionary{prior, _}}:
       do F.R<Registry>:
-        F.check(String.eq(A.sql_type(prior), A.sql_type(kind)), "incompatible types share a dictionary ID")
+        F.check(T.type_eq(prior, kind), "incompatible types share a dictionary ID")
         return reg
 
 def require(existing: Maybe<&2, Dictionary>) -> F.R(Dictionary):
@@ -50,7 +50,7 @@ def require(existing: Maybe<&2, Dictionary>) -> F.R(Dictionary):
     case Some{d}: Done{d}
     case None{}: F.fail(Dictionary, "undeclared dictionary ID")
 
-def kind(d: Dictionary) -> A.Physical:
+def kind(d: Dictionary) -> T.DataType:
   Dictionary{k, _} = d
   k
 

@@ -227,6 +227,71 @@ def check_corrupt(+external: F.Bytes) -> F.R(Unit):
     remaining : F.Bytes <- F.drop(List.reverse(&2, U32, external), 17)
     rejected(Reader.decode(List.reverse(&2, U32, remaining)))
 
+def logical_nested_table() -> T.Table:
+  st_ty : T.DataType = T.TStruct{[T.struct_field("k", T.TInt{32, True{}}, False{}), T.struct_field("v", T.TUtf8{}, True{})]}
+  cols : List<&2, T.Column> = [
+    T.column_of("d", T.TDate32{}),
+    T.column_of("ts_s", T.TTimestamp{T.Second{}, None{}}),
+    T.column_of("ts_tz", T.TTimestamp{T.Microsecond{}, Some{"America/New_York"}}),
+    T.column_of("dec", T.TDecimal128{38, 6}),
+    T.column_of("lst", T.TList{T.TInt{32, True{}}, True{}}),
+    T.column_of("lst_nn", T.TList{T.TInt{32, True{}}, False{}}),
+    T.column_of("st", st_ty),
+    T.column_of("empty_st", T.TStruct{Nil{}}),
+    T.column_of("mp", T.TMap{T.TUtf8{}, T.TInt{32, True{}}, True{}})
+  ]
+  r0 : List<&2, T.Cell> = [
+    T.Date32{20427}, T.Timestamp{0, 1700000000}, T.Timestamp{0, 42},
+    T.Decimal128{0, 0, 0, 123456},
+    T.ListVal{[T.Signed{0, 1}, T.Null{}, T.Signed{0, 3}]},
+    T.ListVal{[T.Signed{0, 10}, T.Signed{0, 20}]},
+    T.StructVal{[T.Signed{0, 7}, T.Utf8{"ok"}]},
+    T.StructVal{Nil{}},
+    T.MapVal{[(T.Utf8{"a"}, T.Signed{0, 10}), (T.Utf8{"b"}, T.Null{})]}
+  ]
+  r1 : List<&2, T.Cell> = [
+    T.Null{}, T.Timestamp{4294967295, 4294967295}, T.Null{},
+    T.Decimal128{4294967295, 4294967295, 4294967295, 4294967295},
+    T.ListVal{Nil{}},
+    T.ListVal{Nil{}},
+    T.Null{},
+    T.Null{},
+    T.MapVal{Nil{}}
+  ]
+  T.Table{cols, [r0, r1]}
+
+def has_arrow1_header(bs: F.Bytes) -> Bool:
+  match bs:
+    case 65 <> 82 <> 82 <> 79 <> 87 <> 49 <> 0 <> 0 <> _: True{}
+    case _: False{}
+
+def table_cols(t: T.Table) -> List<&2, T.Column>:
+  T.Table{cols, _} = t
+  cols
+
+def check_logical_nested_and_file() -> F.R(Unit):
+  +tbl = logical_nested_table()
+  empty_tbl : T.Table = T.Table{table_cols(tbl), Nil{}}
+  do F.R<Unit>:
+    +stream1 : F.Bytes <- Writer.encode(tbl)
+    t_stream : T.Table <- Reader.decode(stream1)
+    stream2 : F.Bytes <- Writer.encode(t_stream)
+    F.check(equal_bytes(stream1, stream2), "logical/nested IPC stream failed to round-trip")
+    +file1 : F.Bytes <- Writer.encode_file(tbl)
+    F.check(has_arrow1_header(file1), "IPC file missing ARROW1 header")
+    t_file : T.Table <- Reader.decode_file(file1)
+    file2 : F.Bytes <- Writer.encode_file(t_file)
+    F.check(equal_bytes(file1, file2), "logical/nested IPC file failed to round-trip")
+    # Empty IPC file round-trip and corrupt header/trailer rejection.
+    +efile : F.Bytes <- Writer.encode_file(empty_tbl)
+    et : T.Table <- Reader.decode_file(efile)
+    efile2 : F.Bytes <- Writer.encode_file(et)
+    F.check(equal_bytes(efile, efile2), "empty IPC file failed to round-trip")
+    rejected(Reader.decode_file(stream1))
+    rejected(Reader.decode_file([65, 82, 82, 79, 87, 49, 0, 0, 0, 0, 0, 0]))
+    bad_trail : F.Bytes <- overwrite(file1, (Layout.length(U32, file1) - 1 : U32), [0])
+    rejected(Reader.decode_file(bad_trail))
+
 def main() -> IO(Unit):
   do IO<Unit>:
     +bytes : F.Bytes <- IO.try(F.Bytes, FileBytes.read("tests/fixtures/pyarrow-v5.arrows"))
@@ -244,4 +309,5 @@ def main() -> IO(Unit):
     IO.try(Unit, IO.pure(F.R(Unit), check_metadata_errors(metadata)))
     IO.try(Unit, IO.pure(F.R(Unit), check_buffer_bounds(metadata, bytes)))
     IO.try(Unit, IO.pure(F.R(Unit), check_empty_buffers_and_dict_nulls(dictionaries)))
+    IO.try(Unit, IO.pure(F.R(Unit), check_logical_nested_and_file()))
     IO.print("Arrow IPC interoperability passed")

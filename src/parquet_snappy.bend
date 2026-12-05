@@ -149,3 +149,171 @@ def decode(+expected: U32, bytes: W.Bytes) -> W.R(W.Bytes):
     +step : W.Step<U32> <- W.step(U32, W.uint(bytes))
     W.check(U32.is_eq(expected, W.parsed(U32, step)), "Snappy length differs from page size")
     commands(U32.to_nat(expected), expected, Done{(W.rest(U32, step), Out{0, Nil{}, Nil{}})})
+
+# Snappy compression with a 10-bit persistent hash trie (0x1e35a7bd hash).
+type MatchPos is Data:
+  MatchPos{pos: U32, bytes: W.Bytes}
+
+type HTree is Data:
+  HEmpty{}
+  HLeaf{entry: MatchPos}
+  HNode{lo: HTree, hi: HTree}
+
+type SwapRes is Data:
+  SwapRes{tree: HTree, prev: Maybe<&2, MatchPos>}
+
+def swap_left(res: SwapRes, hi: HTree) -> SwapRes:
+  SwapRes{lo, prev} = res
+  SwapRes{HNode{lo, hi}, prev}
+
+def swap_right(lo: HTree, res: SwapRes) -> SwapRes:
+  SwapRes{hi, prev} = res
+  SwapRes{HNode{lo, hi}, prev}
+
+def ht_swap_go(depth: Nat, bit: Bool, +h: U32, val: MatchPos, tree: HTree) -> SwapRes:
+  match depth bit tree:
+    case 0n _ HLeaf{old}: SwapRes{HLeaf{val}, Some{old}}
+    case 0n _ _: SwapRes{HLeaf{val}, None{}}
+    case 1n+p False{} HNode{lo, hi}:
+      swap_left(ht_swap_go(p, U32.is_ne((h .&. 1 : U32), 0), (h >> 1n : U32), val, lo), hi)
+    case 1n+p True{} HNode{lo, hi}:
+      swap_right(lo, ht_swap_go(p, U32.is_ne((h .&. 1 : U32), 0), (h >> 1n : U32), val, hi))
+    case 1n+p False{} _:
+      swap_left(ht_swap_go(p, U32.is_ne((h .&. 1 : U32), 0), (h >> 1n : U32), val, HEmpty{}), HEmpty{})
+    case 1n+p True{} _:
+      swap_right(HEmpty{}, ht_swap_go(p, U32.is_ne((h .&. 1 : U32), 0), (h >> 1n : U32), val, HEmpty{}))
+
+def ht_swap(+h: U32, val: MatchPos, tree: HTree) -> SwapRes:
+  ht_swap_go(10n, U32.is_ne((h .&. 1 : U32), 0), (h >> 1n : U32), val, tree)
+
+def push_varint_go(fuel: Nat, small: Bool, +n: U32, acc: W.Bytes) -> W.Bytes:
+  match fuel small:
+    case 0n _: n <> acc
+    case _ True{}: n <> acc
+    case 1n+p False{}:
+      +next = (n >> 7n : U32)
+      push_varint_go(p, U32.is_lt(next, 128), next, ((n .&. 127) .|. 128 : U32) <> acc)
+
+def push_rev_bytes(xs: W.Bytes, acc: W.Bytes) -> W.Bytes:
+  List.reverse.go(&2, U32, xs, acc)
+
+def emit_lit_header_4(small3: Bool, +m: U32, acc: W.Bytes) -> W.Bytes:
+  match small3:
+    case True{}:
+      ((m >> 16n : U32) .&. 255 : U32) <> ((m >> 8n : U32) .&. 255 : U32) <> (m .&. 255 : U32) <> 248 <> acc
+    case False{}:
+      (m >> 24n : U32) <> ((m >> 16n : U32) .&. 255 : U32) <> ((m >> 8n : U32) .&. 255 : U32) <> (m .&. 255 : U32) <> 252 <> acc
+
+def emit_lit_header_2(small2: Bool, +m: U32, acc: W.Bytes) -> W.Bytes:
+  match small2:
+    case True{}: ((m >> 8n : U32) .&. 255 : U32) <> (m .&. 255 : U32) <> 244 <> acc
+    case False{}: emit_lit_header_4(U32.is_le(m, 16777215), m, acc)
+
+def emit_lit_header_1(small1: Bool, +m: U32, acc: W.Bytes) -> W.Bytes:
+  match small1:
+    case True{}: m <> 240 <> acc
+    case False{}: emit_lit_header_2(U32.is_le(m, 65535), m, acc)
+
+def emit_lit_header_0(small0: Bool, +m: U32, acc: W.Bytes) -> W.Bytes:
+  match small0:
+    case True{}: (m << 2n : U32) <> acc
+    case False{}: emit_lit_header_1(U32.is_le(m, 255), m, acc)
+
+def emit_lit_header(+m: U32, acc: W.Bytes) -> W.Bytes:
+  emit_lit_header_0(U32.is_lt(m, 60), m, acc)
+
+def flush_literals(+lit_len: U32, lit_rev: W.Bytes, out: W.Bytes) -> W.Bytes:
+  match lit_len:
+    case 0: out
+    case n:
+      +hdr = emit_lit_header((n - 1 : U32), out)
+      push_rev_bytes(List.reverse(&2, U32, lit_rev), hdr)
+
+def emit_copy_branch(short: Bool, +mlen: U32, +offset: U32, out: W.Bytes) -> W.Bytes:
+  match short:
+    case True{}:
+      tag = (((offset >> 8n : U32) << 5n) .|. ((mlen - 4 : U32) << 2n) .|. 1 : U32)
+      (offset .&. 255 : U32) <> tag <> out
+    case False{}:
+      tag = (((mlen - 1 : U32) << 2n) .|. 2 : U32)
+      ((offset >> 8n : U32) .&. 255 : U32) <> (offset .&. 255 : U32) <> tag <> out
+
+def emit_copy_cmd(+mlen: U32, +offset: U32, out: W.Bytes) -> W.Bytes:
+  emit_copy_branch(U32.is_le(mlen, 11) && U32.is_le(offset, 2047), mlen, offset, out)
+
+def match_len_go(limit: Nat, eq: Bool, xs: W.Bytes, ys: W.Bytes, +acc: U32) -> U32:
+  match limit eq xs ys:
+    case _ False{} _ _: acc
+    case 0n _ _ _: acc
+    case 1n+k True{} +x <> xt +y <> yt:
+      +same = U32.is_eq(x, y)
+      match_len_go(k, same, xt, yt, Bool.pick(U32, same, U32.inc(acc), acc))
+    case _ _ _ _: acc
+
+def match_len(limit: Nat, xs: W.Bytes, ys: W.Bytes) -> U32:
+  match_len_go(limit, True{}, xs, ys, 0)
+
+def drop_n(bs: W.Bytes, n: U32) -> W.Bytes:
+  match bs n:
+    case rest 0: rest
+    case _ <> rest k: drop_n(rest, (k - 1 : U32))
+    case Nil{} _: Nil{}
+
+def hash4(a: U32, b: U32, c: U32, d: U32) -> U32:
+  w = (a .|. (b << 8n) .|. (c << 16n) .|. (d << 24n) : U32)
+  (((w * 506832829 : U32) >> 22n) .&. 1023 : U32)
+
+type EncStep is Data:
+  EncEmitMatch{mlen: U32, offset: U32}
+  EncEmitLit{}
+
+def check_mlen(ok: Bool, mlen: U32, offset: U32) -> EncStep:
+  match ok:
+    case True{}: EncEmitMatch{mlen, offset}
+    case False{}: EncEmitLit{}
+
+def check_offset(ok: Bool, offset: U32, cur: W.Bytes, pbytes: W.Bytes) -> EncStep:
+  match ok:
+    case False{}: EncEmitLit{}
+    case True{}:
+      +mlen = match_len(64n, cur, pbytes)
+      check_mlen(U32.is_ge(mlen, 4), mlen, offset)
+
+def check_candidate(prev: Maybe<&2, MatchPos>, +pos: U32, cur: W.Bytes) -> EncStep:
+  match prev:
+    case None{}: EncEmitLit{}
+    case Some{MatchPos{+ppos, pbytes}}:
+      +offset = (pos - ppos : U32)
+      check_offset(U32.is_gt(pos, ppos) && U32.is_le(offset, 65535), offset, cur, pbytes)
+
+type EncState is Data:
+  EncState{bs: W.Bytes, pos: U32, table: HTree, lit_len: U32, lit_rev: W.Bytes, out: W.Bytes}
+
+def apply_step(step: EncStep, a: U32, cur: W.Bytes, rest: W.Bytes, +pos: U32, table: HTree, +lit_len: U32, lit_rev: W.Bytes, out: W.Bytes) -> EncState:
+  match step:
+    case EncEmitMatch{+mlen, offset}:
+      flushed = flush_literals(lit_len, lit_rev, out)
+      EncState{drop_n(cur, mlen), (pos + mlen : U32), table, 0, Nil{}, emit_copy_cmd(mlen, offset, flushed)}
+    case EncEmitLit{}:
+      EncState{rest, U32.inc(pos), table, U32.inc(lit_len), a <> lit_rev, out}
+
+def apply_swap(swap: SwapRes, a: U32, +cur: W.Bytes, rest: W.Bytes, +pos: U32, +lit_len: U32, lit_rev: W.Bytes, out: W.Bytes) -> EncState:
+  SwapRes{next_table, prev} = swap
+  apply_step(check_candidate(prev, pos, cur), a, cur, rest, pos, next_table, lit_len, lit_rev, out)
+
+def encode_go(fuel: Nat, st: EncState) -> W.Bytes:
+  match fuel st:
+    case _ EncState{Nil{}, _, _, lit_len, lit_rev, out}:
+      List.reverse(&2, U32, flush_literals(lit_len, lit_rev, out))
+    case 0n EncState{_, _, _, lit_len, lit_rev, out}:
+      List.reverse(&2, U32, flush_literals(lit_len, lit_rev, out))
+    case 1n+k EncState{+a <> +b <> +c <> +d <> +tail, +pos, table, lit_len, lit_rev, out}:
+      +cur : W.Bytes = a <> b <> c <> d <> tail
+      encode_go(k, apply_swap(ht_swap(hash4(a, b, c, d), MatchPos{pos, cur}, table), a, cur, b <> c <> d <> tail, pos, lit_len, lit_rev, out))
+    case 1n+k EncState{h <> tail, pos, table, lit_len, lit_rev, out}:
+      encode_go(k, EncState{tail, U32.inc(pos), table, U32.inc(lit_len), h <> lit_rev, out})
+
+def encode(+bytes: W.Bytes) -> W.Bytes:
+  +n = W.count(U32, bytes)
+  hdr = push_varint_go(5n, U32.is_lt(n, 128), n, Nil{})
+  encode_go(U32.to_nat(n), EncState{bytes, 0, HEmpty{}, 0, Nil{}, hdr})

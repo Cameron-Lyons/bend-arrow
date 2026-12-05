@@ -7,6 +7,8 @@ import ../src/parquet_read.bend as Reader
 import ../src/parquet_write.bend as Writer
 import ../src/parquet_hybrid.bend as Hybrid
 import ../src/parquet_snappy.bend as Snappy
+import ../src/parquet_gzip.bend as Gzip
+import ../src/parquet_zstd.bend as Zstd
 
 def expect(test: Bool, description: String) -> IO(Unit):
   match test:
@@ -369,6 +371,168 @@ def test_invalid_inputs(bytes: Files.Bytes) -> IO(Unit):
     expect(failed(Files.Bytes, Hybrid.decode(2, 7, [3, 1])), "truncated packed values were accepted")
     expect(failed(Files.Bytes, Snappy.decode(4, [4, 1, 0])), "invalid Snappy back-reference was accepted")
 
+def repeat_bytes(n: Nat, +b: U32, acc: Files.Bytes) -> Files.Bytes:
+  match n:
+    case 0n: acc
+    case 1n+k: repeat_bytes(k, b, b <> acc)
+
+def codec_rt_ok(expected: Files.Bytes, r: Files.Outcome(Files.Bytes)) -> Bool:
+  match r:
+    case Done{actual}: same_bytes(expected, actual)
+    case Fail{_}: False{}
+
+def test_codec_units() -> IO(Unit):
+  +sample = List.concat(&2, U32, [ascending(64n, 1), repeat_bytes(120n, 65, Nil{}), ascending(64n, 1)])
+  +sn_enc = Snappy.encode(sample)
+  +gz_enc = Gzip.encode(sample)
+  +zs_enc = Zstd.encode(sample)
+  +n = Writer.byte_count(sample, 0)
+  do IO<Unit>:
+    expect(codec_rt_ok(sample, Snappy.decode(n, sn_enc)), "Snappy encode/decode round-trip failed")
+    expect(codec_rt_ok(Nil{}, Snappy.decode(0, Snappy.encode(Nil{}))), "Snappy empty round-trip failed")
+    expect(codec_rt_ok(sample, Gzip.decode(n, gz_enc)), "GZIP encode/decode round-trip failed")
+    expect(codec_rt_ok(Nil{}, Gzip.decode(0, Gzip.encode(Nil{}))), "GZIP empty round-trip failed")
+    expect(failed(Files.Bytes, Gzip.decode(n, change_byte(gz_enc, 0, 0))), "GZIP bad magic was accepted")
+    expect(failed(Files.Bytes, Gzip.decode(n, change_byte(gz_enc, (Writer.byte_count(gz_enc, 0) - 5 : U32), 0))), "GZIP bad CRC was accepted")
+    expect(codec_rt_ok(sample, Zstd.decode(n, zs_enc)), "ZSTD encode/decode round-trip failed")
+    expect(codec_rt_ok(Nil{}, Zstd.decode(0, Zstd.encode(Nil{}))), "ZSTD empty round-trip failed")
+    expect(failed(Files.Bytes, Zstd.decode(n, change_byte(zs_enc, 0, 0))), "ZSTD bad magic was accepted")
+    expect(failed(Files.Bytes, Zstd.decode(n, change_byte(zs_enc, (Writer.byte_count(zs_enc, 0) - 1 : U32), 255))), "ZSTD bad checksum was accepted")
+
+def check_codec_r1(r: List<&2, T.Cell>) -> Bool:
+  match r:
+    case T.Signed{0, 1} <> T.Utf8{"alpha"} <> T.Boolean{True{}} <> Nil{}: True{}
+    case _: False{}
+
+def check_codec_r2(r: List<&2, T.Cell>) -> Bool:
+  match r:
+    case T.Signed{0, 2} <> T.Null{} <> T.Boolean{False{}} <> Nil{}: True{}
+    case _: False{}
+
+def check_codec_r3(r: List<&2, T.Cell>) -> Bool:
+  match r:
+    case T.Signed{0, 3} <> T.Utf8{"alpha"} <> T.Null{} <> Nil{}: True{}
+    case _: False{}
+
+def check_codec_rows(t: T.Table) -> Bool:
+  match t:
+    case T.Table{c1 <> c2 <> c3 <> Nil{}, r1 <> r2 <> r3 <> Nil{}}:
+      col_eq(c1, "id", "INTEGER") && col_eq(c2, "label", "VARCHAR") && col_eq(c3, "flag", "BOOLEAN")
+        && check_codec_r1(r1) && check_codec_r2(r2) && check_codec_r3(r3)
+    case _: False{}
+
+def check_codec_table(codec: Writer.Codec) -> IO(Unit):
+  cols : List<&2, T.Column> = [T.Column{"id", "INTEGER"}, T.Column{"label", "VARCHAR"}, T.Column{"flag", "BOOLEAN"}]
+  rows : T.Rows = [[T.Signed{0, 1}, T.Utf8{"alpha"}, T.Boolean{True{}}],
+           [T.Signed{0, 2}, T.Null{}, T.Boolean{False{}}],
+           [T.Signed{0, 3}, T.Utf8{"alpha"}, T.Null{}]]
+  do IO<Unit>:
+    raw : Files.Bytes <- IO.try(Files.Bytes, IO.pure(Files.Outcome(Files.Bytes), Writer.encode_with(T.Table{cols, rows}, codec)))
+    got : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw)))
+    expect(check_codec_rows(got), "Parquet compressed table round-trip changed rows")
+
+type EqMode is Data:
+  EqCell{a: T.Cell, b: T.Cell}
+  EqList{}
+  EqMap{}
+
+def eq_go(+depth: Nat, xs: List<&2, T.Cell>, ys: List<&2, T.Cell>, ms1: List<&2, T.MapEntry>, ms2: List<&2, T.MapEntry>, mode: EqMode) -> Bool:
+  match depth xs ys ms1 ms2 mode:
+    case 0n _ _ _ _ _: False{}
+    case 1n+ +d _ _ _ _ EqCell{a, b}:
+      match a b:
+        case T.Null{} T.Null{}: True{}
+        case T.Boolean{x} T.Boolean{y}: Bool.not(Bool.xor(x, y))
+        case T.Signed{ah, al} T.Signed{bh, bl}: U32.is_eq(ah, bh) && U32.is_eq(al, bl)
+        case T.Unsigned{ah, al} T.Unsigned{bh, bl}: U32.is_eq(ah, bh) && U32.is_eq(al, bl)
+        case T.Utf8{x} T.Utf8{y}: String.eq(x, y)
+        case T.Bytes{x} T.Bytes{y}: same_bytes(x, y)
+        case T.Date32{x} T.Date32{y}: U32.is_eq(x, y)
+        case T.Timestamp{ah, al} T.Timestamp{bh, bl}: U32.is_eq(ah, bh) && U32.is_eq(al, bl)
+        case T.Decimal128{a1, a2, a3, a4} T.Decimal128{b1, b2, b3, b4}:
+          U32.is_eq(a1, b1) && U32.is_eq(a2, b2) && U32.is_eq(a3, b3) && U32.is_eq(a4, b4)
+        case T.ListVal{l1} T.ListVal{l2}: eq_go(d, l1, l2, Nil{}, Nil{}, EqList{})
+        case T.StructVal{l1} T.StructVal{l2}: eq_go(d, l1, l2, Nil{}, Nil{}, EqList{})
+        case T.MapVal{e1} T.MapVal{e2}: eq_go(d, Nil{}, Nil{}, e1, e2, EqMap{})
+        case _ _: False{}
+    case 1n+ _ Nil{} Nil{} _ _ EqList{}: True{}
+    case 1n+ +d x <> xt y <> yt m1 m2 EqList{}:
+      eq_go(d, Nil{}, Nil{}, Nil{}, Nil{}, EqCell{x, y}) && eq_go(depth, xt, yt, m1, m2, EqList{})
+    case 1n+ _ _ _ _ _ EqList{}: False{}
+    case 1n+ _ _ _ Nil{} Nil{} EqMap{}: True{}
+    case 1n+ +d l1 l2 Con{Tuple{k1, v1}, mt1} Con{Tuple{k2, v2}, mt2} EqMap{}:
+      eq_go(d, Nil{}, Nil{}, Nil{}, Nil{}, EqCell{k1, k2})
+        && eq_go(d, Nil{}, Nil{}, Nil{}, Nil{}, EqCell{v1, v2})
+        && eq_go(depth, l1, l2, mt1, mt2, EqMap{})
+    case 1n+ _ _ _ _ _ EqMap{}: False{}
+
+def rows_eq(a: T.Rows, b: T.Rows) -> Bool:
+  match a b:
+    case Nil{} Nil{}: True{}
+    case r1 <> t1 r2 <> t2: eq_go(32n, r1, r2, Nil{}, Nil{}, EqList{}) && rows_eq(t1, t2)
+    case _ _: False{}
+
+def cols_eq(a: List<&2, T.Column>, b: List<&2, T.Column>) -> Bool:
+  match a b:
+    case Nil{} Nil{}: True{}
+    case T.Column{n1, t1} <> r1 T.Column{n2, t2} <> r2:
+      String.eq(n1, n2) && String.eq(t1, t2) && cols_eq(r1, r2)
+    case _ _: False{}
+
+def tables_eq(a: T.Table, b: T.Table) -> Bool:
+  T.Table{ca, ra} = a
+  T.Table{cb, rb} = b
+  cols_eq(ca, cb) && rows_eq(ra, rb)
+
+def logical_nested_table() -> T.Table:
+  st_ty : T.DataType = T.TStruct{[T.struct_field("k", T.TInt{32, True{}}, False{}), T.struct_field("v", T.TUtf8{}, True{})]}
+  cols : List<&2, T.Column> = [
+    T.column_of("d", T.TDate32{}),
+    T.column_of("ts_ms", T.TTimestamp{T.Millisecond{}, Some{"UTC"}}),
+    T.column_of("ts_ns", T.TTimestamp{T.Nanosecond{}, None{}}),
+    T.column_of("dec", T.TDecimal128{10, 2}),
+    T.column_of("lst", T.TList{T.TInt{32, True{}}, True{}}),
+    T.column_of("st", st_ty),
+    T.column_of("mp", T.TMap{T.TUtf8{}, T.TInt{32, True{}}, True{}})
+  ]
+  r0 : List<&2, T.Cell> = [
+    T.Date32{20427}, T.Timestamp{0, 1000}, T.Timestamp{0, 5000000},
+    T.Decimal128{0, 0, 0, 12345},
+    T.ListVal{[T.Signed{0, 1}, T.Null{}, T.Signed{0, 3}]},
+    T.StructVal{[T.Signed{0, 7}, T.Utf8{"ok"}]},
+    T.MapVal{[(T.Utf8{"a"}, T.Signed{0, 10}), (T.Utf8{"b"}, T.Null{})]}
+  ]
+  r1 : List<&2, T.Cell> = [
+    T.Date32{4294967295}, T.Null{}, T.Timestamp{4294967295, 4294967295},
+    T.Decimal128{4294967295, 4294967295, 4294967295, 4294967295},
+    T.ListVal{Nil{}},
+    T.Null{},
+    T.MapVal{Nil{}}
+  ]
+  r2 : List<&2, T.Cell> = [
+    T.Null{}, T.Timestamp{0, 0}, T.Null{}, T.Null{}, T.Null{},
+    T.StructVal{[T.Signed{0, 9}, T.Null{}]},
+    T.Null{}
+  ]
+  T.Table{cols, [r0, r1, r2]}
+
+def test_logical_nested() -> IO(Unit):
+  +tbl = logical_nested_table()
+  bad_empty_struct : T.Table = T.Table{[T.column_of("e", T.TStruct{Nil{}})], [[T.StructVal{Nil{}}]]}
+  bad_null_req : T.Table = T.Table{[T.column_of("l", T.TList{T.TInt{32, True{}}, False{}})], [[T.ListVal{[T.Null{}]}]]}
+  do IO<Unit>:
+    raw_u : Files.Bytes <- IO.try(Files.Bytes, IO.pure(Files.Outcome(Files.Bytes), Writer.encode_with(tbl, Writer.Uncompressed{})))
+    got_u : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw_u)))
+    expect(tables_eq(tbl, got_u), "Parquet logical/nested Uncompressed round-trip failed")
+    raw_gz : Files.Bytes <- IO.try(Files.Bytes, IO.pure(Files.Outcome(Files.Bytes), Writer.encode_with(tbl, Writer.Gzip{})))
+    got_gz : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw_gz)))
+    expect(tables_eq(tbl, got_gz), "Parquet logical/nested GZIP round-trip failed")
+    raw_zs : Files.Bytes <- IO.try(Files.Bytes, IO.pure(Files.Outcome(Files.Bytes), Writer.encode_with(tbl, Writer.Zstd{})))
+    got_zs : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw_zs)))
+    expect(tables_eq(tbl, got_zs), "Parquet logical/nested ZSTD round-trip failed")
+    expect(failed(Files.Bytes, Writer.encode(bad_empty_struct)), "empty Parquet STRUCT was accepted")
+    expect(failed(Files.Bytes, Writer.encode(bad_null_req)), "null in non-nullable Parquet LIST was accepted")
+
 def main() -> IO(Unit):
   do IO<Unit>:
     +bytes : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/flat-snappy.parquet"))
@@ -381,4 +545,10 @@ def main() -> IO(Unit):
     test_thrift_and_metadata_edges()
     test_more_fixtures()
     test_invalid_inputs(bytes)
+    test_codec_units()
+    check_codec_table(Writer.Uncompressed{})
+    check_codec_table(Writer.Snappy{})
+    check_codec_table(Writer.Gzip{})
+    check_codec_table(Writer.Zstd{})
+    test_logical_nested()
     IO.print("Parquet interoperability passed")
