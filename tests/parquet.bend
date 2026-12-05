@@ -18,57 +18,119 @@ def failed(-A: Type, result: Result<&1, &1, (U32 & String), A>) -> Bool:
     case Fail{_}: True{}
     case _: False{}
 
+def same_bytes(xs: Files.Bytes, ys: Files.Bytes) -> Bool:
+  match xs ys:
+    case Nil{} Nil{}: True{}
+    case x <> xt y <> yt: U32.is_eq(x, y) && same_bytes(xt, yt)
+    case _ _: False{}
+
+def signed_eq(c: T.Cell, hi: U32, lo: U32) -> Bool:
+  match c:
+    case T.Signed{h, l}: U32.is_eq(h, hi) && U32.is_eq(l, lo)
+    case _: False{}
+
+def utf8_eq(c: T.Cell, want: String) -> Bool:
+  match c:
+    case T.Utf8{s}: String.eq(s, want)
+    case _: False{}
+
+def is_null(c: T.Cell) -> Bool:
+  match c:
+    case T.Null{}: True{}
+    case _: False{}
+
+def bytes_eq(c: T.Cell, want: Files.Bytes) -> Bool:
+  match c:
+    case T.Bytes{bs}: same_bytes(bs, want)
+    case _: False{}
+
 # The fixtures were written by PyArrow with its default Snappy and dictionary
 # encodings. The first column is required; all other columns are optional.
+def expected_row(i: U32, c0: T.Cell, c1: T.Cell, c2: T.Cell, c3: T.Cell) -> Bool:
+  match i:
+    case 0: signed_eq(c0, 4294967295, 4294967294) && is_null(c1) && signed_eq(c2, 256, 1) && bytes_eq(c3, [0, 255])
+    case 1: signed_eq(c0, 0, 1) && utf8_eq(c1, "xy") && signed_eq(c2, 4294967295, 4294967294) && bytes_eq(c3, Nil{})
+    case 2: signed_eq(c0, 0, 2) && utf8_eq(c1, "Bénd") && signed_eq(c2, 0, 3) && is_null(c3)
+    case 3: signed_eq(c0, 0, 3) && utf8_eq(c1, "𝄞") && is_null(c2) && bytes_eq(c3, [120])
+    case 4: signed_eq(c0, 0, 4) && utf8_eq(c1, "") && signed_eq(c2, 4026531840, 2) && bytes_eq(c3, [121])
+    case 5: signed_eq(c0, 0, 5) && is_null(c1) && is_null(c2) && bytes_eq(c3, [102, 111, 111])
+    case _: False{}
+
 def expected(i: U32, row: List<&2, T.Cell>) -> Bool:
-  match i row:
-    case 0 T.Signed{4294967295, 4294967294} <> T.Null{} <> T.Signed{256, 1} <> T.Bytes{0 <> 255 <> Nil{}} <> Nil{}: True{}
-    case 1 T.Signed{0, 1} <> T.Utf8{"xy"} <> T.Signed{4294967295, 4294967294} <> T.Bytes{Nil{}} <> Nil{}: True{}
-    case 2 T.Signed{0, 2} <> T.Utf8{"Bénd"} <> T.Signed{0, 3} <> T.Null{} <> Nil{}: True{}
-    case 3 T.Signed{0, 3} <> T.Utf8{"𝄞"} <> T.Null{} <> T.Bytes{120 <> Nil{}} <> Nil{}: True{}
-    case 4 T.Signed{0, 4} <> T.Utf8{""} <> T.Signed{4026531840, 2} <> T.Bytes{121 <> Nil{}} <> Nil{}: True{}
-    case 5 T.Signed{0, 5} <> T.Null{} <> T.Null{} <> T.Bytes{102 <> 111 <> 111 <> Nil{}} <> Nil{}: True{}
-    case _ _: False{}
+  match row:
+    case c0 <> c1 <> c2 <> c3 <> Nil{}: expected_row(i, c0, c1, c2, c3)
+    case _: False{}
 
 def check_cells(rows: List<&2, List<&2, T.Cell>>, +i: U32) -> Bool:
   match rows:
     case Nil{}: U32.is_eq(i, 6)
     case row <> rest: expected(i, row) && check_cells(rest, (i + 1 : U32))
 
+def col_eq(c: T.Column, name: String, kind: String) -> Bool:
+  T.Column{n, k} = c
+  String.eq(n, name) && String.eq(k, kind)
+
 def check_rows(table: T.Table) -> Bool:
   match table:
-    case T.Table{T.Column{"a", "INTEGER"} <> T.Column{"β", "VARCHAR"} <> T.Column{"C", "BIGINT"} <> T.Column{"b", "BLOB"} <> Nil{}, rows}:
-      check_cells(rows, 0)
+    case T.Table{c1 <> c2 <> c3 <> c4 <> Nil{}, rows}:
+      col_eq(c1, "a", "INTEGER") && col_eq(c2, "β", "VARCHAR")
+        && col_eq(c3, "C", "BIGINT") && col_eq(c4, "b", "BLOB")
+        && check_cells(rows, 0)
     case _: False{}
 
 def primitives(row: List<&2, T.Cell>, b: Bool) -> Bool:
   match row:
-    case T.Signed{4294967295, 4294967168} <> T.Unsigned{0, 255} <> T.Signed{4294967295, 4294934528} <> T.Unsigned{0, 65535} <> T.Unsigned{0, 4294967295} <> T.Unsigned{4294967295, 4294967295} <> T.Float{x} <> T.Double{1086324800, 0} <> T.Boolean{actual} <> Nil{}:
-      F32.is_eq(x, (0.0 - 1.25 : F32)) && Bool.not(Bool.xor(actual, b))
+    case T.Signed{h1, l1} <> T.Unsigned{h2, l2} <> T.Signed{h3, l3} <> T.Unsigned{h4, l4} <> T.Unsigned{h5, l5} <> T.Unsigned{h6, l6} <> T.Float{x} <> T.Double{h7, l7} <> T.Boolean{actual} <> Nil{}:
+      U32.is_eq(h1, 4294967295) && U32.is_eq(l1, 4294967168)
+        && U32.is_eq(h2, 0) && U32.is_eq(l2, 255)
+        && U32.is_eq(h3, 4294967295) && U32.is_eq(l3, 4294934528)
+        && U32.is_eq(h4, 0) && U32.is_eq(l4, 65535)
+        && U32.is_eq(h5, 0) && U32.is_eq(l5, 4294967295)
+        && U32.is_eq(h6, 4294967295) && U32.is_eq(l6, 4294967295)
+        && F32.is_eq(x, (0.0 - 1.25 : F32))
+        && U32.is_eq(h7, 1086324800) && U32.is_eq(l7, 0)
+        && Bool.not(Bool.xor(actual, b))
     case _: False{}
+
+def all_nulls(cells: List<&2, T.Cell>, n: Nat) -> Bool:
+  match cells n:
+    case Nil{} 0n: True{}
+    case T.Null{} <> t 1n+k: all_nulls(t, k)
+    case _ _: False{}
 
 def primitive_table(table: T.Table) -> Bool:
   match table:
-    case T.Table{_, first <> (T.Null{} <> T.Null{} <> T.Null{} <> T.Null{} <> T.Null{} <> T.Null{} <> T.Null{} <> T.Null{} <> T.Null{} <> Nil{}) <> last <> Nil{}}:
-      primitives(first, True{}) && primitives(last, False{})
+    case T.Table{_, first <> mid <> last <> Nil{}}:
+      primitives(first, True{}) && all_nulls(mid, 9n) && primitives(last, False{})
     case _: False{}
 
 def empty_table(table: T.Table) -> Bool:
   match table:
-    case T.Table{T.Column{"x", "INTEGER"} <> T.Column{"s", "VARCHAR"} <> Nil{}, Nil{}}: True{}
+    case T.Table{c1 <> c2 <> Nil{}, Nil{}}:
+      col_eq(c1, "x", "INTEGER") && col_eq(c2, "s", "VARCHAR")
     case _: False{}
+
+def legacy_row(row: List<&2, T.Cell>, name: String, has_score: Bool, score: U32) -> Bool:
+  match row has_score:
+    case T.Utf8{s} <> T.Signed{h, l} <> Nil{} True{}:
+      String.eq(s, name) && U32.is_eq(h, 0) && U32.is_eq(l, score)
+    case T.Utf8{s} <> T.Null{} <> Nil{} False{}:
+      String.eq(s, name)
+    case _ _: False{}
 
 def legacy_rows(rows: List<&2, List<&2, T.Cell>>) -> Bool:
   match rows:
-    case (T.Utf8{"Ada"} <> T.Signed{0, 12} <> Nil{}) <> (T.Utf8{"Lin"} <> T.Signed{0, 7} <> Nil{}) <> (T.Utf8{"Ada"} <> T.Null{} <> Nil{}) <> (T.Utf8{"Eli"} <> T.Signed{0, 3} <> Nil{}) <> Nil{}: True{}
+    case r1 <> r2 <> r3 <> r4 <> Nil{}:
+      legacy_row(r1, "Ada", True{}, 12) && legacy_row(r2, "Lin", True{}, 7)
+        && legacy_row(r3, "Ada", False{}, 0) && legacy_row(r4, "Eli", True{}, 3)
     case _: False{}
 
 # Captured from the original DuckDB 1.5.6 round-trip example. Its optional
 # score column stores four definition levels in a padded 256-value packed run.
 def legacy_scores(table: T.Table) -> Bool:
   match table:
-    case T.Table{T.Column{"name", "VARCHAR"} <> T.Column{"score", "INTEGER"} <> Nil{}, rows}:
-      legacy_rows(rows)
+    case T.Table{c1 <> c2 <> Nil{}, rows}:
+      col_eq(c1, "name", "VARCHAR") && col_eq(c2, "score", "INTEGER") && legacy_rows(rows)
     case _: False{}
 
 # PyArrow 26.0.1, data_page_version=2.0, Snappy, three row groups of 12 and four rows per page.
@@ -122,7 +184,10 @@ def checksum_error(result: Files.Outcome(T.Table)) -> Bool:
 
 def checksum_rows(table: T.Table) -> Bool:
   match table:
-    case T.Table{_, (T.Signed{0, 17} <> T.Utf8{"apricot"} <> Nil{}) <> (T.Null{} <> T.Utf8{"plum"} <> Nil{}) <> (T.Signed{4294967295, 4294967294} <> T.Utf8{"apricot"} <> Nil{}) <> Nil{}}: True{}
+    case T.Table{_, (T.Signed{h1, l1} <> T.Utf8{s1} <> Nil{}) <> (T.Null{} <> T.Utf8{s2} <> Nil{}) <> (T.Signed{h3, l3} <> T.Utf8{s3} <> Nil{}) <> Nil{}}:
+      U32.is_eq(h1, 0) && U32.is_eq(l1, 17) && String.eq(s1, "apricot")
+        && String.eq(s2, "plum")
+        && U32.is_eq(h3, 4294967295) && U32.is_eq(l3, 4294967294) && String.eq(s3, "apricot")
     case _: False{}
 
 # PyArrow 26.0.1, Snappy, V2, write_page_checksum=True. Each mutation
@@ -140,12 +205,6 @@ def ascending(n: Nat, +first: U32) -> Files.Bytes:
   match n:
     case 0n: Nil{}
     case 1n+p: first <> ascending(p, U32.inc(first))
-
-def same_bytes(xs: Files.Bytes, ys: Files.Bytes) -> Bool:
-  match xs ys:
-    case Nil{} Nil{}: True{}
-    case x <> xt y <> yt: U32.is_eq(x, y) && same_bytes(xt, yt)
-    case _ _: False{}
 
 def decoded_levels(expected: Files.Bytes, result: Files.Outcome(Files.Bytes)) -> Bool:
   match result:
@@ -193,7 +252,7 @@ def nullable_cells(bits: Files.Bytes, rows: T.Rows) -> Bool:
 
 def nullable_table(bits: Files.Bytes, table: T.Table) -> Bool:
   match table:
-    case T.Table{T.Column{"n", "INTEGER"} <> Nil{}, rows}: nullable_cells(bits, rows)
+    case T.Table{c1 <> Nil{}, rows}: col_eq(c1, "n", "INTEGER") && nullable_cells(bits, rows)
     case _: False{}
 
 def test_levels() -> IO(Unit):
@@ -217,24 +276,39 @@ def test_snappy() -> IO(Unit):
     output : Files.Bytes <- IO.try(Files.Bytes, IO.pure(Files.Outcome(Files.Bytes), Snappy.decode(265, input)))
     expect(same_bytes(output, expected), "Snappy copy changed bytes across checkpoints or overlaps")
 
+def thrift_flags_eq(xs: List<&2, Wire.Value>, want: List<&2, Bool>) -> Bool:
+  match xs want:
+    case Nil{} Nil{}: True{}
+    case Wire.Flag{b} <> xt w <> wt: Bool.not(Bool.xor(b, w)) && thrift_flags_eq(xt, wt)
+    case _ _: False{}
+
 def thrift_bool_list_ok(r: Wire.R(Wire.Bytes & Wire.Value)) -> Bool:
   match r:
-    case Done{Tuple{Nil{}, Wire.Struct{Wire.Field{1, Wire.Seq{Wire.Flag{True{}} <> Wire.Flag{False{}} <> Wire.Flag{True{}} <> Wire.Flag{False{}} <> Nil{}}} <> Nil{}}}}: True{}
+    case Done{Tuple{Nil{}, Wire.Struct{Wire.Field{id, Wire.Seq{xs}} <> Nil{}}}}:
+      U32.is_eq(id, 1) && thrift_flags_eq(xs, [True{}, False{}, True{}, False{}])
+    case _: False{}
+
+def thrift_other_field(f: Wire.Field, want_id: U32) -> Bool:
+  match f:
+    case Wire.Field{id, Wire.Other{}}: U32.is_eq(id, want_id)
     case _: False{}
 
 def thrift_map_uuid_ok(r: Wire.R(Wire.Bytes & Wire.Value)) -> Bool:
   match r:
-    case Done{Tuple{Nil{}, Wire.Struct{Wire.Field{4, Wire.Int{Wire.Small{42}}} <> Wire.Field{3, Wire.Other{}} <> Wire.Field{2, Wire.Other{}} <> Wire.Field{1, Wire.Other{}} <> Nil{}}}}: True{}
+    case Done{Tuple{Nil{}, Wire.Struct{Wire.Field{id4, Wire.Int{Wire.Small{v}}} <> f3 <> f2 <> f1 <> Nil{}}}}:
+      U32.is_eq(id4, 4) && U32.is_eq(v, 42)
+        && thrift_other_field(f3, 3) && thrift_other_field(f2, 2) && thrift_other_field(f1, 1)
     case _: False{}
 
 def single_42_table(r: Files.Outcome(T.Table)) -> Bool:
   match r:
-    case Done{T.Table{T.Column{"n", "INTEGER"} <> Nil{}, (T.Signed{0, 42} <> Nil{}) <> Nil{}}}: True{}
+    case Done{T.Table{c1 <> Nil{}, (T.Signed{h, l} <> Nil{}) <> Nil{}}}:
+      col_eq(c1, "n", "INTEGER") && U32.is_eq(h, 0) && U32.is_eq(l, 42)
     case _: False{}
 
 def empty_n_table(r: Files.Outcome(T.Table)) -> Bool:
   match r:
-    case Done{T.Table{T.Column{"n", "INTEGER"} <> Nil{}, Nil{}}}: True{}
+    case Done{T.Table{c1 <> Nil{}, Nil{}}}: col_eq(c1, "n", "INTEGER")
     case _: False{}
 
 def encrypted_error(r: Files.Outcome(T.Table)) -> Bool:
@@ -273,6 +347,28 @@ def test_thrift_and_metadata_edges() -> IO(Unit):
     expect(empty_n_table(Reader.decode(plain_zero_pq)), "zero-row-group plain Parquet failed")
     expect(encrypted_error(Reader.decode(enc_zero_pq)), "encrypted zero-row-group Parquet was accepted")
 
+def test_more_fixtures() -> IO(Unit):
+  do IO<Unit>:
+    raw : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/primitive-types.parquet"))
+    typed : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw)))
+    expect(primitive_table(typed), "numeric widths, floating-point words or packed booleans changed")
+    empty : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/empty-snappy.parquet"))
+    table : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(empty)))
+    expect(empty_table(table), "empty dictionary-only chunks lost their schema")
+    legacy : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/duckdb-scores.parquet"))
+    scores : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(legacy)))
+    expect(legacy_scores(scores), "DuckDB padded definition levels changed scores or nulls")
+
+def test_invalid_inputs(bytes: Files.Bytes) -> IO(Unit):
+  do IO<Unit>:
+    expect(failed(Files.Bytes, Hybrid.decode(1, 1, [5, 1])), "truncated padded run was accepted")
+    expect(failed(Files.Bytes, Hybrid.decode(1, 1, [5, 1, 0, 2, 1])), "extra run after padded final run was accepted")
+    expect(failed(T.Table, Reader.decode(damaged(bytes))), "invalid dictionary page header was accepted")
+    expect(failed(T.Table, Reader.decode([80, 65, 82, 49, 255, 255, 255, 255, 80, 65, 82, 49])), "invalid footer length was accepted")
+    expect(failed(Files.Bytes, Hybrid.decode(1, 1, [2, 2])), "out-of-range RLE value was accepted")
+    expect(failed(Files.Bytes, Hybrid.decode(2, 7, [3, 1])), "truncated packed values were accepted")
+    expect(failed(Files.Bytes, Snappy.decode(4, [4, 1, 0])), "invalid Snappy back-reference was accepted")
+
 def main() -> IO(Unit):
   do IO<Unit>:
     +bytes : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/flat-snappy.parquet"))
@@ -283,20 +379,6 @@ def main() -> IO(Unit):
     test_snappy()
     test_levels()
     test_thrift_and_metadata_edges()
-    raw : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/primitive-types.parquet"))
-    typed : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw)))
-    expect(primitive_table(typed), "numeric widths, floating-point words or packed booleans changed")
-    empty : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/empty-snappy.parquet"))
-    table : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(empty)))
-    expect(empty_table(table), "empty dictionary-only chunks lost their schema")
-    legacy : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/duckdb-scores.parquet"))
-    scores : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(legacy)))
-    expect(legacy_scores(scores), "DuckDB padded definition levels changed scores or nulls")
-    expect(failed(Files.Bytes, Hybrid.decode(1, 1, [5, 1])), "truncated padded run was accepted")
-    expect(failed(Files.Bytes, Hybrid.decode(1, 1, [5, 1, 0, 2, 1])), "extra run after padded final run was accepted")
-    expect(failed(T.Table, Reader.decode(damaged(bytes))), "invalid dictionary page header was accepted")
-    expect(failed(T.Table, Reader.decode([80, 65, 82, 49, 255, 255, 255, 255, 80, 65, 82, 49])), "invalid footer length was accepted")
-    expect(failed(Files.Bytes, Hybrid.decode(1, 1, [2, 2])), "out-of-range RLE value was accepted")
-    expect(failed(Files.Bytes, Hybrid.decode(2, 7, [3, 1])), "truncated packed values were accepted")
-    expect(failed(Files.Bytes, Snappy.decode(4, [4, 1, 0])), "invalid Snappy back-reference was accepted")
+    test_more_fixtures()
+    test_invalid_inputs(bytes)
     IO.print("Parquet interoperability passed")

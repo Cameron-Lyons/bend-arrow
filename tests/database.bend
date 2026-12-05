@@ -57,7 +57,7 @@ def counted(db: DB.Connection, sql: String, expected: U32) -> IO(Unit):
     result : T.Table <- IO.try(T.Table, DB.query(db, sql))
     check_count(result, expected)
 
-def row_edits(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
+def row_edits_core(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
   do IO<Unit>:
     IO.try(Unit, DB.exec(a, "CREATE TABLE edits(a INT, b BIGINT, v VARCHAR); INSERT INTO edits VALUES (1,10,'x'), (2,20,NULL), (3,30,'y')"))
     IO.try(Unit, DB.exec(a, "UPDATE edits SET b = a, a = 9, v = 'new' WHERE a = 1 OR (a = 2 AND v IS NULL)"))
@@ -74,6 +74,9 @@ def row_edits(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
     invalid_command(a, "DELETE FROM read_parquet('missing/inexistent.parquet')")
     IO.try(Unit, DB.exec(a, "UPDATE edits SET a = 1::INT WHERE false"))
     counted(a, "SELECT count(*) FROM edits WHERE v = 'new'", 2)
+
+def row_edits_tx_and_ctas(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
+  do IO<Unit>:
     IO.try(Unit, DB.exec(a, "BEGIN; DELETE FROM edits WHERE false; UPDATE edits SET a = 1 WHERE a = 0"))
     IO.try(Unit, DB.exec(b, "INSERT INTO edits VALUES (4,40,'other')"))
     IO.try(Unit, DB.exec(a, "COMMIT; BEGIN; CREATE TEMP TABLE copied AS SELECT * FROM edits"))
@@ -92,7 +95,12 @@ def row_edits(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
     invalid_command(a, "CREATE TABLE dup_ctas_src AS SELECT a, a FROM edits")
     IO.try(Unit, DB.exec(a, "DELETE FROM update WHERE set = 2; DROP TABLE edits"))
 
-def check_catalog(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
+def row_edits(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
+  do IO<Unit>:
+    row_edits_core(a, b)
+    row_edits_tx_and_ctas(a, b)
+
+def check_catalog_insert(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
   do IO<Unit>:
     IO.try(Unit, DB.exec(a, "CREATE TEMP TABLE staging AS SELECT i FROM range(2) t(i); CREATE TABLE totals(n BIGINT)"))
     IO.try(Unit, DB.exec(a, "INSERT INTO totals SELECT * FROM staging; INSERT INTO totals SELECT n FROM totals; INSERT INTO totals SELECT 7"))
@@ -105,6 +113,9 @@ def check_catalog(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
     IO.try(Unit, DB.exec(a, "BEGIN; DROP TABLE totals; DROP TABLE staging; ROLLBACK"))
     total : T.Table <- IO.try(T.Table, DB.query(a, "SELECT count(*) FROM totals"))
     check_count(total, 5)
+
+def check_catalog_drop(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
+  do IO<Unit>:
     IO.try(Unit, DB.exec(a, "BEGIN; DROP TABLE staging; DROP TABLE IF EXISTS absent; INSERT INTO totals SELECT 1 WHERE false"))
     IO.try(Unit, DB.exec(b, "INSERT INTO totals VALUES (8)"))
     IO.try(Unit, DB.exec(a, "COMMIT"))
@@ -121,6 +132,11 @@ def check_catalog(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
     nullable : T.Table <- IO.try(T.Table, DB.query(a, "SELECT count(*) FROM txt WHERE v IS NULL"))
     check_count(nullable, 2)
     IO.try(Unit, DB.exec(a, "CREATE TEMP TABLE if(drop INT); INSERT INTO if SELECT 1; DROP TABLE if"))
+
+def check_catalog(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
+  do IO<Unit>:
+    check_catalog_insert(a, b)
+    check_catalog_drop(a, b)
 
 def expect_rev(ok: Bool) -> IO(Unit):
   match ok:
