@@ -2,9 +2,6 @@ import Base
 import ./table.bend as T
 import ./file_bytes.bend as F
 
-# Pure table constraint definitions, constraint validation, and incremental WAL
-# delta operations shared by catalog.bend and store_codec.bend.
-
 type TableConstraints is Data:
   TableConstraints{
     not_null: List<&2, Bool>,
@@ -88,8 +85,6 @@ def drop_meta_upper(metas: MetaList, +upper: String) -> MetaList:
 
 def set_meta(metas: MetaList, +name: String, c: TableConstraints) -> MetaList:
   TableMeta{name, c} <> drop_meta_upper(metas, String.to_upper(name))
-
-# --- Cell total order for UNIQUE / PRIMARY KEY duplicate detection ---
 
 def then_cmp(first: Cmp, next: Unit -> Cmp) -> Cmp:
   match first:
@@ -244,8 +239,6 @@ def tuple_cmp(xs: List<&2, T.Cell>, ys: List<&2, T.Cell>) -> Cmp:
 def tuple_le(xs: List<&2, T.Cell>, ys: List<&2, T.Cell>) -> Bool:
   Cmp.is_le(tuple_cmp(xs, ys))
 
-# --- Constraint checking ---
-
 def not_null_fail(cols: List<&2, T.Column>) -> F.Outcome(Unit):
   match cols:
     case T.Column{name, _} <> _: Fail{(T.err_inval(), "NOT NULL constraint failed: " ++ name)}
@@ -295,7 +288,6 @@ def extract_key_cell(got: Maybe<&2, T.Cell>, more: Unit -> Maybe<&2, List<&2, T.
     case Some{T.Null{}}: None{}
     case Some{c}: prepend_key_cell(c, more(Unit{}))
 
-# Returns None if any column in the key is NULL (SQL UNIQUE treats NULLs as distinct).
 def extract_key(key_cols: List<&2, Nat>, +row: List<&2, T.Cell>) -> Maybe<&2, List<&2, T.Cell>>:
   match key_cols:
     case Nil{}: Some{Nil{}}
@@ -347,8 +339,6 @@ def check_constraints(c: TableConstraints, cols: List<&2, T.Column>, +rows: T.Ro
     _ : Unit <- check_pk(pk, rows)
     check_unique_all(uks, rows)
 
-# --- Pure WAL Delta Replay Helpers ---
-
 def patch_row_cell_step(hit: Bool, c: T.Cell, rest: List<&2, T.Cell>, value: T.Cell, more: Unit -> F.Outcome(List<&2, T.Cell>)) -> F.Outcome(List<&2, T.Cell>):
   match hit:
     case True{}: Done{value <> rest}
@@ -380,8 +370,6 @@ def patch_cmp_step(cmp: Cmp, r: List<&2, T.Cell>, cps: List<&2, CellPatch>, on_e
     case LT{}: on_lt(r)
     case GT{}: Fail{(T.err_inval(), "WAL update row indices out of order")}
 
-# Row patches are sorted by strictly increasing row_index.
-# Recursion shrinks on `rows` (every branch consumes one row or terminates).
 def apply_row_patches_go(rows: T.Rows, patches: List<&2, RowPatch>, +cur: U32, +acc: T.Rows) -> F.Outcome(T.Rows):
   match rows patches:
     case rest Nil{}: Done{List.reverse.go(&2, List<&2, T.Cell>, acc, rest)}
@@ -397,8 +385,6 @@ def delete_cmp_step(cmp: Cmp, on_eq: Unit -> F.Outcome(T.Rows), on_lt: Unit -> F
     case LT{}: on_lt(Unit{})
     case GT{}: Fail{(T.err_inval(), "WAL delete row indices out of order")}
 
-# Deleted indices are sorted strictly increasing.
-# Recursion shrinks on `rows`.
 def delete_indices_go(rows: T.Rows, indices: List<&2, U32>, +cur: U32, +acc: T.Rows) -> F.Outcome(T.Rows):
   match rows indices:
     case rest Nil{}: Done{List.reverse.go(&2, List<&2, T.Cell>, acc, rest)}

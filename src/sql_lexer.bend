@@ -36,8 +36,6 @@ def keywords() -> List<&2, String>:
 def command_word(+word: String) -> Bool:
   String.eq(word, "DROP") || String.eq(word, "UPDATE") || String.eq(word, "DELETE") || String.eq(word, "VACUUM")
 
-# Recognize command-specific words only where they introduce syntax. Quoted
-# words and existing unquoted identifiers elsewhere keep their names.
 def contextual(+word: String, acc: Tokens) -> Bool:
   match acc:
     case Nil{}: command_word(word)
@@ -229,7 +227,6 @@ def after_quote_step(doubled: Bool, +q: U32, code: U32, buf: String, acc: Tokens
     case True{}: Done{Quoted{q, SCon{Chr{q}, buf}, acc}}
     case False{}: bare(code, "", quoted_token(String.reverse(buf), q) <> acc)
 
-# A doubled quote represents one quote inside an identifier or string.
 def advance(state: LexState, +code: U32) -> Checked(LexState):
   match state:
     case Bare{buf, acc}: bare(code, buf, acc)

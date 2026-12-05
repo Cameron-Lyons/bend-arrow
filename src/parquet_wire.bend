@@ -1,6 +1,5 @@
 import Base
 
-# Byte cursors and checked results shared by the Parquet metadata and page readers.
 def Bytes() -> Data:
   List<&2, U32>
 
@@ -189,7 +188,6 @@ def field_id(previous: U32, delta: U32) -> P(U32):
     case 0: bs => field_id_result(varint.go(0, 1, 0, bs))
     case k: P.pure(U32, (previous + k : U32))
 
-# A copyable cursor result lets metadata decoders use both fields in do blocks.
 type Step<-A: Data> is Data:
   Step{rest: Bytes(), value: A}
 
@@ -218,7 +216,7 @@ def integer_result(r: R(Bytes() & Number)) -> R(Bytes() & Value):
 def integer() -> P(Value):
   bs => integer_result(varint.go(0, 1, 0, bs))
 
-# Booleans in a struct are encoded in its field header; collections carry a byte (1=true, 0=false).
+# Thrift Compact encodes struct booleans in the field header and collection booleans as a byte (1=true, 0=false).
 def flag_byte(b: U32, bs: Bytes()) -> R(Bytes() & Value):
   match b:
     case 1: Done{(bs, Flag{True{}})}

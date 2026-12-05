@@ -244,14 +244,12 @@ def check_concurrent(+conc_path: String) -> IO(Unit):
   do IO<Unit>:
     +setup : DB.Connection <- IO.try(DB.Connection, DB.open(conc_path))
     IO.try(Unit, DB.exec(setup, "CREATE TABLE items(v INT); INSERT INTO items VALUES (10), (20)"))
-    # Concurrent queries sharing a single DB.Connection over IO.fork.
     r1 : Chan(U32) <- IO.fork(U32, fork_reader(setup))
     r2 : Chan(U32) <- IO.fork(U32, fork_reader(setup))
     s1 : U32 <- IO.join(U32, r1)
     s2 : U32 <- IO.join(U32, r2)
     expect_equal(U32.is_eq(s1, 30) && U32.is_eq(s2, 30))
     IO.try(Unit, DB.close(setup))
-    # Concurrent connections writing via IO.fork: at least one succeeds; conflicts fail cleanly with 11.
     w1 : Chan(U32) <- IO.fork(U32, fork_writer(conc_path, "INSERT INTO items VALUES (3)"))
     w2 : Chan(U32) <- IO.fork(U32, fork_writer(conc_path, "INSERT INTO items VALUES (4)"))
     +ok1 : U32 <- IO.join(U32, w1)
@@ -471,7 +469,6 @@ def check_all_types(+base: String) -> IO(Unit):
 
 def check_constraints_enforced(+db: DB.Connection) -> IO(Unit):
   do IO<Unit>:
-    # Duplicate PK, NULL PK, NULL NOT NULL, duplicate UNIQUE all rejected with EINVAL
     invalid_command(db, "INSERT INTO accounts(id, email) VALUES (1, 'dup@x')")
     invalid_command(db, "INSERT INTO accounts(id, email) VALUES (NULL, 'nullpk@x')")
     invalid_command(db, "INSERT INTO accounts(id, email) VALUES (99, NULL)")
@@ -480,7 +477,6 @@ def check_constraints_enforced(+db: DB.Connection) -> IO(Unit):
     invalid_command(db, "UPDATE accounts SET email = 'bob@x' WHERE id = 1")
     invalid_command(db, "UPDATE accounts SET email = NULL WHERE id = 1")
     invalid_command(db, "UPDATE accounts SET id = 2 WHERE id = 1")
-    # Composite PK & UNIQUE enforcement
     invalid_command(db, "INSERT INTO pairs VALUES (1, 1, 'dup-pk')")
     invalid_command(db, "INSERT INTO pairs VALUES (1, NULL, 'null-pk')")
     invalid_command(db, "INSERT INTO pairs VALUES (9, 9, 'p1')")
@@ -489,42 +485,33 @@ def check_constraints_and_defaults(+base: String) -> IO(Unit):
   +db_path = base ++ ".constraints.benddb"
   do IO<Unit>:
     +db : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
-    # Reject malformed constraint definitions
     invalid_command(db, "CREATE TABLE bad_pk(a INT PRIMARY KEY, b INT PRIMARY KEY)")
     invalid_command(db, "CREATE TABLE bad_def(a INT DEFAULT 'oops')")
     invalid_command(db, "CREATE TABLE bad_ref(a INT, UNIQUE (missing))")
-    # Valid table with PRIMARY KEY, NOT NULL, UNIQUE, DEFAULT
     IO.try(Unit, DB.exec(db, "CREATE TABLE accounts(id INT PRIMARY KEY, email VARCHAR NOT NULL UNIQUE, role VARCHAR NOT NULL DEFAULT 'member', code INT UNIQUE)"))
-    # Column-list INSERT filling DEFAULT 'member' and NULL for code
     IO.try(Unit, DB.exec(db, "INSERT INTO accounts(id, email) VALUES (1, 'alice@x'), (2, 'bob@x')"))
-    # Explicit DEFAULT keyword in VALUES and multiple NULLs allowed in UNIQUE column
     IO.try(Unit, DB.exec(db, "INSERT INTO accounts VALUES (3, 'carol@x', DEFAULT, 100)"))
     IO.try(Unit, DB.exec(db, "INSERT INTO accounts(id, email, code) SELECT 4, 'dave@x', 200"))
-    # Composite table-level PRIMARY KEY and UNIQUE
     IO.try(Unit, DB.exec(db, "CREATE TABLE pairs(a INT, b INT, tag VARCHAR, PRIMARY KEY (a, b), UNIQUE (tag))"))
     IO.try(Unit, DB.exec(db, "INSERT INTO pairs VALUES (1, 1, 'p1'), (1, 2, NULL), (2, 1, NULL)"))
     counted(db, "SELECT count(*) FROM accounts WHERE role = 'member'", 4)
     check_constraints_enforced(db)
-    # Statement-level swap on UNIQUE column + UPDATE SET col = DEFAULT
     IO.try(Unit, DB.exec(db, "UPDATE accounts SET code = CASE WHEN code = 100 THEN 200 WHEN code = 200 THEN 100 ELSE code END"))
     IO.try(Unit, DB.exec(db, "UPDATE accounts SET role = 'admin' WHERE id = 1"))
     counted(db, "SELECT count(*) FROM accounts WHERE role = 'admin'", 1)
     IO.try(Unit, DB.exec(db, "UPDATE accounts SET role = DEFAULT WHERE id = 1"))
     counted(db, "SELECT count(*) FROM accounts WHERE role = 'member'", 4)
-    # Close & reopen: verify constraints + defaults persist through BDB4 WAL replay
     IO.try(Unit, DB.close(db))
     +re1 : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
     check_constraints_enforced(re1)
     IO.try(Unit, DB.exec(re1, "INSERT INTO accounts(id, email) VALUES (5, 'eve@x')"))
     counted(re1, "SELECT count(*) FROM accounts WHERE role = 'member'", 5)
-    # VACUUM -> close & reopen: verify constraints + defaults persist through BDB5 compact checkpoint!
     IO.try(Unit, DB.vacuum(re1))
     IO.try(Unit, DB.close(re1))
     +re2 : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
     check_constraints_enforced(re2)
     IO.try(Unit, DB.exec(re2, "INSERT INTO accounts(id, email) VALUES (6, 'frank@x')"))
     counted(re2, "SELECT count(*) FROM accounts WHERE role = 'member'", 6)
-    # WITH CTE + JOIN + HAVING via DB.query
     counted(re2, "WITH admins AS (SELECT id FROM accounts WHERE id <= 3) SELECT count(*) FROM accounts a JOIN admins x ON a.id = x.id", 3)
     IO.try(Unit, DB.close(re2))
 

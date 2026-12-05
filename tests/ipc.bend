@@ -10,9 +10,6 @@ import ../src/ipc_write.bend as Writer
 import ../src/parquet_write.bend as ParquetWriter
 import ../src/parquet_read.bend as ParquetReader
 
-# The fixture was made by PyArrow 26.0.1 using ipc.new_stream and write_batch.
-# The source batch contains lower bounds, upper bounds and nulls. PyArrow
-# wrote that batch, a zero-row slice, and a slice containing the last two rows.
 def expected() -> T.Table:
   names : List<&2, T.Column> = [T.Column{"bool", "BOOLEAN"}, T.Column{"int8", "TINYINT"}, T.Column{"int16", "SMALLINT"},
            T.Column{"int32", "INTEGER"}, T.Column{"int64", "BIGINT"}, T.Column{"uint8", "UTINYINT"},
@@ -61,8 +58,6 @@ def check_stream(external: F.Bytes) -> F.R(Unit):
     check_normalized(actual, wanted)
     check_parquet(table, wanted)
 
-# PyArrow wrote two dictionaries, appended "green" with a delta, then
-# replaced both dictionaries. The score dictionary itself contains a null.
 def check_dictionaries(external: F.Bytes) -> F.R(Unit):
   cols : List<&2, T.Column> = [T.Column{"label", "VARCHAR"}, T.Column{"score", "INTEGER"}]
   rows : T.Rows = [[T.Utf8{"blue"}, T.Null{}], [T.Null{}, T.Signed{0, 40}], [T.Utf8{"red"}, T.Signed{0, 40}],
@@ -86,7 +81,6 @@ def null_dictionary_row(table: T.Table) -> Bool:
 
 def check_keys(+external: F.Bytes) -> F.R(Unit):
   do F.R<Unit>:
-    # A stream may carry an entirely null record before the dictionaries.
     header : F.Bytes <- F.drop(external, 4)
     size : U32 <- F.u32(header)
     schema : F.Span <- F.split(external, (8 + size : U32))
@@ -96,7 +90,6 @@ def check_keys(+external: F.Bytes) -> F.R(Unit):
     F.check(null_dictionary_row(t), "lost null indices preceding their dictionaries")
     used : F.Bytes <- index_record([T.Signed{0, 0}, T.Null{}])
     rejected(Reader.decode(List.append(&2, U32, initial, used)))
-    # Add a batch after the fixture's replacements, before its EOS marker.
     backwards : F.Bytes <- F.drop(List.reverse(&2, U32, external), 8)
     +prior : F.Bytes = List.reverse(&2, U32, backwards)
     negative : F.Bytes <- index_record([T.Signed{4294967295, 4294967295}, T.Null{}])
@@ -122,17 +115,12 @@ def null_payload(cells: ArrayData.Cells) -> F.R(Unit):
 
 def check_null_payload() -> F.R(Unit):
   do F.R<Unit>:
-    # A null string may occupy nonempty, invalid UTF-8 bytes. Offsets must
-    # still advance over that payload before decoding the next valid string.
     cells : ArrayData.Cells <- ArrayData.var_values(True{}, 2, 1,
       ArrayData.Buffer{[2], 1},
       ArrayData.Buffer{Writer.chunks([Layout.u32(0), Layout.u32(3), Layout.u32(5)]), 12},
       ArrayData.Buffer{[255, 255, 255, 111, 107], 5})
     null_payload(cells)
 
-# PyArrow 26.0.1 wrote the same 14 rows using legacy V4 and modern V5 framing.
-# Both schemas have binary-valued field metadata and a pandas metadata key.
-# The V5 record batch carries its own application metadata.
 def metadata_rows(n: Nat, +i: U32) -> T.Rows:
   match n:
     case 0n: Nil{}
@@ -162,25 +150,21 @@ def rejected_with(result: F.R(T.Table), message: String) -> F.R(Unit):
 
 def check_metadata_errors(+stream: F.Bytes) -> F.R(Unit):
   do F.R<Unit>:
-    # Replace the fixture's 20-byte field key with an extension declaration.
+    # Offset 264 holds the fixture's 20-byte field metadata key.
     name : F.Bytes <- UTF8.encode("ARROW:extension:name")
     extension : F.Bytes <- overwrite(stream, 264, name)
     rejected_with(Reader.decode(extension), "unsupported metadata key ARROW:extension:name")
-    # Change the batch metadata version to V4 and turn its application key
-    # into the old experimental body-compression marker.
+    # Offset 350 holds the batch metadata version (set to V4 = 3); offset 408 holds its key prefix.
     v4 : F.Bytes <- overwrite(stream, 350, [3])
     marker : F.Bytes <- UTF8.encode("ARROW")
     compressed : F.Bytes <- overwrite(v4, 408, marker)
     rejected_with(Reader.decode(compressed), "unsupported metadata key ARROW:experimental_compression")
-    # Shorten the declared 80-byte body while leaving the physical bytes and
-    # next frame intact. A buffer may never consume either as part of its data.
+    # Offset 360 holds the declared 80-byte body length; offset 98 holds a string NUL terminator.
     short : F.Bytes <- overwrite(stream, 360, [72])
     rejected_with(Reader.decode(short), "buffer extends past message body")
     unterminated : F.Bytes <- overwrite(stream, 98, [1])
     rejected_with(Reader.decode(unterminated), "unterminated string")
 
-# Shorten descriptors while leaving their bytes in the stream. Array decoders
-# must honor each declared length even when enough padding or data follows.
 def check_buffer_bounds(+metadata: F.Bytes, +scalars: F.Bytes) -> F.R(Unit):
   do F.R<Unit>:
     bitmap : F.Bytes <- overwrite(metadata, 536, [1])
@@ -204,19 +188,17 @@ def valid_nonnull_dict_row(t: T.Table) -> Bool:
 
 def check_empty_buffers_and_dict_nulls(+dictionaries: F.Bytes) -> F.R(Unit):
   do F.R<Unit>:
-    # Compliant {offset: 0, length: 0} buffers after non-empty buffers (msg 3 buf 2 & msg 8 buf 2).
+    # Offsets 752 and 1752 hold {offset, length: 0} buffer offsets (msg 3 buf 2 and msg 8 buf 2).
     z1 : F.Bytes <- overwrite(dictionaries, 752, [0])
     z2 : F.Bytes <- overwrite(z1, 1752, [0])
     check_dictionaries(z2)
-    # Mark 'score' field (offset 62) non-nullable: referenced dictionary NULL must be rejected.
+    # Offset 62 holds the nullable flag for the 'score' field.
     +req_score : F.Bytes <- overwrite(dictionaries, 62, [0])
     rejected_with(Reader.decode(req_score), "null in a required field")
-    # Same non-nullable 'score' with a dictionary containing an UNREFERENCED null must succeed.
     +prefix : F.Span <- F.split(req_score, 632)
     valid_batch : F.Bytes <- index_record([T.Signed{0, 0}, T.Unsigned{0, 0}])
     ok_table : T.Table <- Reader.decode(List.append(&2, U32, F.head(prefix), valid_batch))
     F.check(valid_nonnull_dict_row(ok_table), "non-nullable dictionary field rejected unreferenced dictionary null")
-    # Writer < 2 GiB overflow guards for variable-width offsets and padded batch body offsets.
     overflow_error(Writer.VarAcc, Writer.var_step_counted((Nil{}, 1), Nil{}, 2147483647))
     overflow_error(Writer.BodyAcc, Writer.body_step_counted((Nil{}, 1), Nil{}, 2147483640, 0))
 
@@ -282,7 +264,6 @@ def check_logical_nested_and_file() -> F.R(Unit):
     t_file : T.Table <- Reader.decode_file(file1)
     file2 : F.Bytes <- Writer.encode_file(t_file)
     F.check(equal_bytes(file1, file2), "logical/nested IPC file failed to round-trip")
-    # Empty IPC file round-trip and corrupt header/trailer rejection.
     +efile : F.Bytes <- Writer.encode_file(empty_tbl)
     et : T.Table <- Reader.decode_file(efile)
     efile2 : F.Bytes <- Writer.encode_file(et)

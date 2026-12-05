@@ -22,8 +22,6 @@ def to_writer_codec(c: Codec) -> Writer.Codec:
     case Gzip{}: Writer.Gzip{}
     case Zstd{}: Writer.Zstd{}
 
-# Double single quotes inside a SQL string literal. Backslashes and UTF-8
-# characters retain their ordinary meaning in a standard SQL string literal.
 def path_literal_go(path: String, acc: String) -> String:
   match path:
     case SNil{}: String.reverse(SCon{Chr{39}, acc})
@@ -33,7 +31,6 @@ def path_literal_go(path: String, acc: String) -> String:
 def path_literal(path: String) -> String:
   path_literal_go(path, SCon{Chr{39}, SNil{}})
 
-# A table expression for use after FROM.
 def scan(path: String) -> String:
   "read_parquet(" ++ path_literal(path) ++ ")"
 
@@ -74,10 +71,6 @@ def write(db: DB.Connection, query: String, path: String) -> IO(F.Outcome(Unit))
   do IO<F.Outcome(Unit)>:
     result : F.Outcome(T.Table) <- DB.query(db, query)
     write_result(result, path)
-
-# ============================================================================
-# STREAMING PARQUET WRITER (ONE ROW GROUP AT A TIME)
-# ============================================================================
 
 type FileWriter is Type:
   FileWriter{
@@ -191,10 +184,6 @@ def finish_writer_tail(file: File, tail: F.Outcome(F.Bytes)) -> IO(F.Outcome(Uni
 def finish_writer(writer: FileWriter) -> IO(F.Outcome(Unit)):
   FileWriter{file, schema, _, offset, total_rows, groups_rev} = writer
   finish_writer_tail(file, Writer.encode_footer_bytes(schema, total_rows, List.reverse(&2, F.Bytes, groups_rev), offset))
-
-# ============================================================================
-# RANDOM-ACCESS PARQUET READER (READ ONE ROW GROUP AT A TIME VIA File.read_at)
-# ============================================================================
 
 type FileReader is Type:
   FileReader{file: File, body_size: U32, meta: Reader.FileMetadata}
@@ -334,7 +323,6 @@ def open_reader_opened(opened: F.Outcome(File)) -> IO(F.Outcome(FileReader)):
 def open_reader(path: String) -> IO(F.Outcome(FileReader)):
   IO.bind(F.Outcome(File), F.Outcome(FileReader), File.open(path, "r"), open_reader_opened)
 
-# Read ONLY the column chunks of row group `idx` via File.read_at.
 def find_rg(rgs: List<&2, Reader.RowGroupMeta>, idx: U32) -> Maybe<&2, Reader.RowGroupMeta>:
   match rgs idx:
     case Nil{} _: None{}

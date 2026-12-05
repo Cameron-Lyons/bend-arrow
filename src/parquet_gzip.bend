@@ -2,12 +2,6 @@ import Base
 import ./parquet_wire.bend as W
 import ./random_access_list.bend as Index
 
-# Pure Bend RFC 1951 DEFLATE and RFC 1952 GZIP codec (decode and encode).
-
-# ==============================================================================
-# IEEE 802.3 CRC-32 (reflected polynomial 0xEDB88320)
-# ==============================================================================
-
 def crc_pick(b1: Bool, b0: Bool, v0: U32, v1: U32, v2: U32, v3: U32) -> U32:
   match b1 b0:
     case False{} False{}: v0
@@ -42,10 +36,6 @@ def crc_and_len_go(bytes: W.Bytes, crc: U32, len: U32) -> U32 & U32:
     case Nil{}: (U32.xor(crc, 4294967295), len)
     case b <> tail: crc_and_len_go(tail, crc_byte(crc, b), (len + 1 : U32))
 
-# ==============================================================================
-# Shared RFC 1951 Length / Distance Code Arithmetic
-# ==============================================================================
-
 type CodeSpec is Data:
   CodeSpec{base: U32, extra: U32}
 
@@ -76,10 +66,6 @@ def dist_spec_small(small: Bool, +dsym: U32) -> CodeSpec:
 
 def dist_spec(+dsym: U32) -> CodeSpec:
   dist_spec_small(U32.is_lt(dsym, 4), dsym)
-
-# ==============================================================================
-# Checkpointed Output Window (DEFLATE 32 KiB LZ77 sliding window + member CRC)
-# ==============================================================================
 
 type Output is Data:
   Out{
@@ -151,10 +137,6 @@ def copy(+n: U32, +offset: U32, +expected: U32, +out: Output) -> W.R(Output):
   ok = U32.is_ne(offset, 0) && U32.is_le(offset, 32768) && U32.is_le(offset, mwritten) && U32.is_le(n, left)
   copy_checked(ok, n, offset, out)
 
-# ==============================================================================
-# DEFLATE Bit Reader (LSB-first within bytes, no over-reading)
-# ==============================================================================
-
 type Bits is Data:
   Bits{bytes: W.Bytes, buf: U32, avail: U32}
 
@@ -211,10 +193,6 @@ def align_byte(bits: Bits) -> W.Bytes:
   Bits{bs, _, _} = bits
   bs
 
-# ==============================================================================
-# Canonical Huffman Tree Builder and Decoder
-# ==============================================================================
-
 type Huff is Data:
   HEmpty{}
   HLeaf{sym: U32}
@@ -266,7 +244,6 @@ def huff_decode_go(fuel: Nat, tree: Huff, bits: Bits) -> W.R(BitVal):
 def huff_decode(tree: Huff, bits: Bits) -> W.R(BitVal):
   huff_decode_go(16n, tree, bits)
 
-# Count code-length frequencies in a 16-slot Array<U32>.
 type CountState is Type:
   CountSt{counts: Array<U32>, max_len: U32, total: U32, eob_ok: Bool}
 
@@ -289,7 +266,6 @@ def count_lens_go(lens: W.Bytes, +idx: U32, st: CountState) -> CountState:
     case +len <> rest:
       count_lens_go(rest, (idx + 1 : U32), count_step(U32.is_ne(len, 0), len, idx, st))
 
-# Compute canonical next_code[1..max_bits] and check over-subscription / completeness.
 type CodeGenState is Type:
   CGOver{}
   CGCont{counts: Array<U32>, next_codes: Array<U32>, len: U32, left: U32, code: U32, prev_cnt: U32}
@@ -369,10 +345,6 @@ def build_huff_from_counts(kind: HuffKind, max_bits: U32, lens: W.Bytes, cst: Co
 def build_huff(kind: HuffKind, max_bits: U32, +lens: W.Bytes) -> W.R(Huff):
   build_huff_from_counts(kind, max_bits, lens, count_lens_go(lens, 0, CountSt{[0 : U32^4n], 0, 0, False{}}))
 
-# ==============================================================================
-# Fixed and Dynamic Huffman Tables
-# ==============================================================================
-
 type LitTable is Data:
   FixedLit{}
   DynLit{tree: Huff}
@@ -421,8 +393,6 @@ def decode_dist_sym(tab: DistTable, bits: Bits) -> W.R(BitVal):
   match tab:
     case DynDist{tree}: huff_decode(tree, bits)
     case FixedDist{}: read_bits_msb(5n, bits, 0)
-
-# Dynamic Huffman header (BTYPE=2)
 
 def clen_order() -> W.Bytes:
   [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
@@ -551,10 +521,6 @@ def decode_dyn_tables(bits: Bits) -> W.R(DynTables):
     W.check(U32.is_le(num_lit, 286), "DEFLATE HLIT exceeds 286")
     clen_st : ClenState <- read_clens_go(U32.to_nat(num_clen), clen_order(), Done{ClenSt{bv_bits(bv3), [0 : U32^5n]}})
     decode_dyn_finish(num_lit, num_dist, clen_st)
-
-# ==============================================================================
-# DEFLATE Block Decoders (Stored, Fixed, Dynamic)
-# ==============================================================================
 
 type BlockState is Data:
   BlockSt{bits: Bits, out: Output}
@@ -687,10 +653,6 @@ def deflate_loop(fuel: Nat, +expected: U32, st: W.R(DeflateState)) -> W.R(W.Byte
     case 1n+k Done{DefCont{bits, out}}:
       deflate_loop(k, expected, deflate_step(expected, bits, out))
 
-# ==============================================================================
-# RFC 1952 GZIP Header, Trailer, and Concatenated Member Decoder
-# ==============================================================================
-
 type HdrCursor is Data:
   HdrCur{bytes: W.Bytes, crc: U32}
 
@@ -797,10 +759,6 @@ def decode(+expected: U32, +bytes: W.Bytes) -> W.R(W.Bytes):
     W.check(U32.is_ne(in_len, 0), "empty GZIP input")
     decode_members_loop(fuel, fuel, expected, Done{MemCont{bytes, Out{0, 0, 4294967295, Nil{}, Nil{}}}})
 
-# ==============================================================================
-# RFC 1951 DEFLATE + RFC 1952 GZIP Encoder (LZ77 + Fixed Huffman / Stored)
-# ==============================================================================
-
 type BitWriter is Data:
   BW{buf: U32, bits: U32, rev: W.Bytes, count: U32}
 
@@ -857,8 +815,6 @@ def bw_fixed_lit_branch(is_lo: Bool, bw: BitWriter, +sym: U32) -> BitWriter:
 def bw_fixed_lit(bw: BitWriter, +sym: U32) -> BitWriter:
   bw_fixed_lit_branch(U32.is_le(sym, 143), bw, sym)
 
-# Inverse length and distance coding for Fixed Huffman encoding
-
 def len_extra_bits(+d: U32) -> U32:
   e1 = Bool.pick(U32, U32.is_lt(d, 16), 1, 2)
   e2 = Bool.pick(U32, U32.is_lt(d, 64), 3, Bool.pick(U32, U32.is_lt(d, 128), 4, 5))
@@ -910,10 +866,6 @@ def bw_emit_dist(bw: BitWriter, dist: U32) -> BitWriter:
 
 def bw_emit_match(bw: BitWriter, len: U32, dist: U32) -> BitWriter:
   bw_emit_dist(bw_emit_len(bw, len), dist)
-
-# ==============================================================================
-# LZ77 Hash-Chain Matcher over a Chunk (<= 65535 bytes)
-# ==============================================================================
 
 def hash3(+b0: U32, b1: U32, b2: U32) -> U32:
   ((((b0 * 31 + b1) * 31 + b2) .^. (b0 << 7n)) .&. 4095 : U32)
@@ -993,7 +945,6 @@ def find_match_go(fuel: Nat, +pos: U32, +max_len: U32, st: MatchStep) -> MatchSt
       ok = U32.is_ne(cand, 0) && U32.is_le(cand, pos) && U32.is_le((pos + 1 - cand : U32), 32768)
       find_match_go(k, pos, max_len, match_try_cand(ok, buf, prev, cand, pos, max_len, bl, bd))
 
-# Read 3 bytes at pos and update hash tables (head and prev), returning previous head.
 type HashInsRes is Type:
   HashIns{buf: Array<U32>, head: Array<U32>, prev: Array<U32>, b0: U32, old_head: U32}
 
@@ -1017,7 +968,6 @@ def hash_ins_1(head: Array<U32>, prev: Array<U32>, +pos: U32, r: Array<U32> & U3
 def hash_insert(buf: Array<U32>, head: Array<U32>, prev: Array<U32>, +pos: U32) -> HashInsRes:
   hash_ins_1(head, prev, pos, Array.get(U32, buf, pos))
 
-# Insert intermediate positions for short matches (len <= 32).
 type LzState is Type:
   LzSt{buf: Array<U32>, head: Array<U32>, prev: Array<U32>, bw: BitWriter, pos: U32}
   LzDone{bw: BitWriter}
@@ -1096,10 +1046,6 @@ def compress_fixed_chunk(buf: Array<U32>, +chunk_len: U32, is_final: Bool, buf0:
   bw1 = lz_loop(U32.to_nat(chunk_len), chunk_len, LzSt{buf, [0 : U32^12n], [0 : U32^15n], bw0, 0})
   bw_fixed_lit(bw1, 256)
 
-# ==============================================================================
-# Per-Chunk Stored vs Fixed Huffman Selection and GZIP Framing
-# ==============================================================================
-
 def rev_append(chunk_rev: W.Bytes, main_rev: W.Bytes) -> W.Bytes:
   List.reverse.go(&2, U32, List.reverse(&2, U32, chunk_rev), main_rev)
 
@@ -1156,7 +1102,7 @@ def encode_finish_frame(crc: U32, len: U32, bw: BitWriter) -> W.Bytes:
 def encode_nonempty(is_empty: Bool, bytes: W.Bytes, crc: U32, +len: U32) -> W.Bytes:
   match is_empty:
     case True{}:
-      # 10-byte GZIP header + 5-byte final empty stored block + 8-byte zero trailer.
+      # 10-byte RFC 1952 GZIP header, 5-byte final empty stored DEFLATE block, and 8-byte zero trailer.
       [31, 139, 8, 0, 0, 0, 0, 0, 0, 255, 1, 0, 0, 255, 255, 0, 0, 0, 0, 0, 0, 0, 0]
     case False{}:
       nchunks = ((len / 65535) + 2 : U32)

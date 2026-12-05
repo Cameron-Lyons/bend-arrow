@@ -3,7 +3,6 @@ import ./table.bend as T
 import ./arrow_layout.bend as A
 import ./utf8.bend as UTF8
 
-# Resolve the schema once before checking externally supplied rows.
 type ColumnType is Data:
   Typed{dtype: T.DataType}
   Wide{signed: Bool}

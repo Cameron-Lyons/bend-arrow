@@ -39,8 +39,7 @@ def parse_dtype_res(m: Maybe<&2, T.DataType>, name: String) -> R(T.DataType):
 def parse_dtype(+name: String) -> R(T.DataType):
   parse_dtype_res(T.parse_type(name), name)
 
-# FlatBuffers tables follow their vtables. All uoffsets point forward from
-# the word containing the offset. The schema and batch headers share Message.
+# FlatBuffers tables follow their vtables; uoffsets point forward from the offset word.
 def message(tag: U32, header_offset: U32, body_size: U32) -> Bytes:
   chunks([L.u32(16), [12,0,24,0,4,0,6,0,8,0,16,0], L.u32(12),
           [4,0,tag,0], L.u32(header_offset), L.u32(0), L.u64(body_size)])
@@ -317,7 +316,7 @@ def push_fixed(c: T.Cell, dt: T.DataType, acc: Bytes) -> R(Bytes):
     case T.Date32{days} T.TDate32{}: Done{L.push_u32(days, acc)}
     case T.Timestamp{h, l} T.TTimestamp{_, _}: Done{L.push_u32(h, L.push_u32(l, acc))}
     case T.Decimal128{a, b, c_w, d} T.TDecimal128{_, _}:
-      # Arrow Decimal128 is 16-byte little-endian two's complement: d (LSB) .. a (MSB).
+      # Arrow Decimal128 wire format is 16-byte little-endian two's complement (d LSB to a MSB).
       Done{L.push_u32(a, L.push_u32(b, L.push_u32(c_w, L.push_u32(d, acc))))}
     case _ _: Fail{(22, "cell disagrees with Arrow field type")}
 
@@ -340,7 +339,6 @@ def scalar_payload(dt: T.DataType, xs: List<&2, T.Cell>) -> R(List<&2, Bytes>):
         data : Bytes <- fixed_data_go(xs, f, Done{Nil{}})
         return [data]
 
-# Pack validity bitmap, length, and null count in a single tail-recursive pass.
 type Validity is Data:
   Validity{length: U32, nulls: U32, bitmap: Bytes}
 
@@ -366,7 +364,6 @@ def check_nullable(nullable: Bool, nulls: U32) -> R(Unit):
     case False{} _: Fail{(22, "null in a non-nullable Arrow field")}
     case True{} _: Done{Unit{}}
 
-# Default zero cell for non-nullable child slots inside a NULL Struct row.
 def default_cells_go(+depth: Nat, sfs: List<&2, T.StructField>, dt: Maybe<&2, T.DataType>) -> List<&2, T.Cell>:
   match depth sfs dt:
     case 0n _ _: Nil{}
@@ -388,7 +385,6 @@ def default_cells_go(+depth: Nat, sfs: List<&2, T.StructField>, dt: Maybe<&2, T.
       head = Bool.pick(List<&2, T.Cell>, fnl, [T.Null{}], default_cells_go(d, Nil{}, Some{ft}))
       List.append(&2, T.Cell, head, default_cells_go(depth, tail, None{}))
 
-# List flattening into offsets + child cells.
 type ListFlat is Data:
   ListFlat{offsets: Bytes, elems: List<&2, T.Cell>}
 
@@ -417,7 +413,6 @@ def flatten_list_go(xs: List<&2, T.Cell>, state: R(ListFlatAcc)) -> R(ListFlat):
       flatten_list_go(t, list_flat_step_counted(push_cells_counted(items, elems_rev, 0), offs_rev, off))
     case _ <> _ _: Fail{(22, "expected a ListVal cell")}
 
-# Map flattening into offsets + key cells + value cells.
 type MapFlat is Data:
   MapFlat{offsets: Bytes, keys: List<&2, T.Cell>, vals: List<&2, T.Cell>, total: U32}
 
@@ -449,7 +444,6 @@ def flatten_map_go(xs: List<&2, T.Cell>, state: R(MapFlatAcc)) -> R(MapFlat):
       flatten_map_go(t, map_flat_step(push_kv_counted(es, kr, vr, 0), offs_rev, off))
     case _ <> _ _: Fail{(22, "expected a MapVal cell")}
 
-# Unpack StructVal rows into T.Rows (substituting default cells for NULL structs).
 def unpack_struct_rows(xs: List<&2, T.Cell>, +defaults: List<&2, T.Cell>, acc: T.Rows) -> R(T.Rows):
   match xs:
     case Nil{}: Done{List.reverse(&2, List<&2, T.Cell>, acc)}
@@ -628,7 +622,6 @@ def body_step_counted(pair: Bytes & U32, desc_rev: Bytes, +off: U32, count: U32)
     next_desc : Bytes = L.push_u64(len, L.push_u64(off, desc_rev))
     return BodyAcc{push_pad_zeros(pad, next_body), next_desc, ((off + len : U32) + pad : U32), U32.inc(count)}
 
-# Build padded record body and buffer descriptors in a single pass over buffers.
 def assemble_body(bufs: List<&2, Bytes>, state: R(BodyAcc)) -> R(BodyParts):
   match bufs state:
     case _ Fail{err}: Fail{err}
@@ -713,7 +706,6 @@ def encode(table: T.Table) -> R(Bytes):
     within_limit(U32.is_le(hdr_len, 2147483639))
     records_go(row_groups(rows, Nil{}, T.batch_size()), cols, hdr_len, push_rev(sized_bytes(hdr), Nil{}))
 
-# Arrow IPC random-access File format (.arrow / .feather).
 type Block is Data:
   Block{offset: U32, meta_len: U32, body_len: U32}
 

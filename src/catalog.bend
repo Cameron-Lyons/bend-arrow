@@ -89,8 +89,6 @@ def table_rows(table: T.Table) -> T.Rows:
   T.Table{_, rows} = table
   rows
 
-# --- Value Cell Parsing (Shared by DEFAULT & INSERT VALUES) ---
-
 def checked_value_cell(target: String, lit: P.Literal) -> L.Checked(T.Cell):
   P.Lit{cell, kind, _} = lit
   P.expect(T.Cell, M.compatible_type(target, kind), cell, "VALUES row disagrees with table schema")
@@ -119,8 +117,6 @@ def parse_value_split(s: P.Split, +target: String, +tokens: L.Tokens) -> L.Check
 
 def parse_value_cell(target: String, +tokens: L.Tokens) -> L.Checked(T.Cell):
   parse_value_split(P.split(tokens, L.Symbol{58}), target, tokens)
-
-# --- CREATE TABLE Column & Table-Level Constraint Parsing ---
 
 type ColDef is Data:
   ColDef{
@@ -412,8 +408,6 @@ def parse_table_defs(tail: L.Tokens) -> L.Checked(ParsedSchema):
     items : List<&2, TableDefItem> <- parse_def_items(P.segments(P.tp_inner(tp), Nil{}, Nil{}))
     build_parsed_schema(items)
 
-# --- Edit & Delta Tracking ---
-
 type Edit is Data:
   Edit{catalog: Catalog, dirty: Bool, deltas: CM.Deltas}
 
@@ -458,8 +452,6 @@ def create(tokens: L.Tokens, catalog: Catalog, temp: Bool, external: Entries) ->
   match tokens:
     case L.Name{name} <> rest: create_body(rest, name, catalog, temp, external)
     case _: L.error(Edit, "expected CREATE TABLE name (...) or AS SELECT")
-
-# --- INSERT VALUES & INSERT SELECT (with optional column list, DEFAULT, constraints) ---
 
 def col_at(cols: List<&2, T.Column>, idx: Nat) -> L.Checked(T.Column):
   match cols idx:
@@ -618,8 +610,6 @@ def prepare_select_rows(col_map: Maybe<&2, List<&2, Nat>>, +cols: List<&2, T.Col
         _ : Unit <- compatible_mapped_cols(idxs, cols, source_cols)
         remap_sel_rows(extra, cols, defs, idxs, Nil{})
 
-# --- Table Alteration & Delta Emission ---
-
 type Change is Data:
   AddValues{col_names: Maybe<&2, List<&2, String>>, values: V.RawRows}
   AddSelection{col_names: Maybe<&2, List<&2, String>>, source: T.Table}
@@ -714,8 +704,6 @@ def alter(c: Catalog, name: String, +change: Change, optional: Bool) -> L.Checke
   do L.Checked<Edit>:
     res : Changed <- change_entries_upper(local, tmeta, upper, change)
     local_change(res, Catalog{stored, local, smeta, tmeta}, upper, change, optional)
-
-# --- SQL Statement Dispatch ---
 
 def insert_vals(c: Catalog, name: String, cnames: Maybe<&2, List<&2, String>>, tokens: L.Tokens) -> L.Checked(Edit):
   do L.Checked<Edit>:

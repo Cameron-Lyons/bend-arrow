@@ -1,7 +1,6 @@
 import Base
 import ./parquet_wire.bend as W
 
-# RLE / bit-packed hybrid decoder shared by definition levels and dictionary IDs.
 # A packed run occupies complete groups of eight values. DuckDB can pad the
 # final run to a larger block, so its physical size and logical count differ.
 type Bits is Data:
@@ -12,7 +11,6 @@ def mask(n: U32) -> U32:
     case 32: 4294967295
     case k: ((1 << U32.to_nat(k)) - 1 : U32)
 
-# Fast path for 1-bit values (definition levels and PLAIN/RLE booleans).
 def unpack_one(n: Nat, left: U32, bs: W.Bytes, +word: U32, acc: W.Bytes) -> W.R(W.Bytes):
   match n left:
     case 0n _: Done{acc}

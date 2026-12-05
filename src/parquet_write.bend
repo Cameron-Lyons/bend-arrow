@@ -54,7 +54,6 @@ def byte_count(xs: Bytes(), acc: U32) -> U32:
 def le32(+x: U32) -> Bytes():
   A.u32(x)
 
-# A U32 varint needs at most five bytes. Compact Thrift zigzags signed integers.
 def varint.go(fuel: Nat, +n: U32, small: Bool) -> Bytes():
   match fuel small:
     case 0n _: [n]
@@ -150,7 +149,6 @@ def encode_plain_values(dt: T.DataType, xs: List<&2, T.Cell>) -> Result<&1, &1, 
     case T.TBoolean{}: encode_bool_vals_go(xs, 1, 0, Nil{})
     case other: encode_other_vals_go(xs, other, Done{Nil{}})
 
-# 1-bit hybrid RLE/bit-packed definition level encoder (preserved for compact 1-bit levels).
 def level_run(n: U32, value: U32) -> Bytes():
   join([varint((n << 1n : U32)), [value]])
 
@@ -211,7 +209,6 @@ def levels.go(xs: Bytes(), count: U32, +mask: U32, bits: U32, state: LevelState)
 def level_bytes(xs: Bytes()) -> Bytes():
   levels.go(xs, 0, 1, 0, LevelState{NoLevels{}, Nil{}})
 
-# General RLE encoder for multi-bit Dremel repetition/definition levels (max_level >= 2).
 def rle_val_bytes(byte_w: U32, +v: U32) -> Bytes():
   match byte_w:
     case 1: [(v .&. 255 : U32)]
@@ -250,7 +247,6 @@ def encode_levels_section(max_lvl: U32, xs: Bytes()) -> Bytes():
       +enc = rle_multi(bw, xs)
       join([le32(A.length(U32, enc)), enc])
 
-# Compact field tags contain the field-ID delta and the wire type.
 def i32_field(delta: U32, n: U32) -> Bytes():
   ((delta << 4n) .|. 5 : U32) <> number(n)
 
@@ -259,7 +255,7 @@ def i64_field(delta: U32, n: U32) -> Bytes():
 
 def data_page(rows: U32, +payload: Bytes()) -> Bytes():
   +size = number(A.length(U32, payload))
-  # PageHeader, then DataPageHeader with PLAIN values and RLE levels.
+  # Thrift Compact PageHeader followed by DataPageHeader with PLAIN values and RLE levels.
   join([[21, 0, 21], size, [21], size, [44, 21], number(rows), [21, 0, 21, 6, 21, 6, 0, 0], payload])
 
 type PageResult is Data:
@@ -301,16 +297,15 @@ def annotation(kind: A.Physical) -> Bytes():
     case A.Integer{32, True{}}: Nil{}
     case A.Integer{64, True{}}: Nil{}
     case A.Integer{+width, +signed}:
-      # LogicalType.INTEGER contains a bitWidth byte and isSigned boolean.
+      # LogicalType.INTEGER carries a bitWidth byte and an isSigned boolean.
       bool_field = Bool.pick(U32, signed, 17, 18)
       join([i32_field(2, converted_int(width, signed)), [76, 172, 19, width, bool_field, 0, 0]])
     case _: Nil{}
 
 def leaf(+kind: A.Physical, name: Bytes()) -> Bytes():
-  # SchemaElement with OPTIONAL repetition, a name and any type annotation.
+  # SchemaElement with OPTIONAL repetition, name, and optional type annotation.
   join([i32_field(1, type_id(kind)), i32_field(2, 1), [24], name, annotation(kind), [0]])
 
-# Full Thrift Compact SchemaElement serialization for logical and nested SchemaNodes.
 def encode_utf8_len(s: String) -> Result<&1, &1, Error(), Bytes()>:
   do Result<&1, &1, Error(), Bytes()>:
     +raw : Bytes() <- UTF8.encode(s)
@@ -343,7 +338,7 @@ def dt_annotation(dt: T.DataType) -> Bytes():
 def schema_leaf_elem(dt: T.DataType, phys: U32, rep: U32, name_bin: Bytes()) -> Bytes():
   match dt:
     case T.TDecimal128{+p, +s}:
-      # type=7(FLBA), type_length=16, rep, name, converted=5, scale=s, precision=p, logicalType=DECIMAL{1:s, 2:p}.
+      # Thrift Compact SchemaElement: type=7 (FLBA), type_length=16, rep, name, converted=5, scale, precision, LogicalType.DECIMAL.
       join([i32_field(1, 7), i32_field(1, 16), i32_field(1, rep), [24], name_bin,
         i32_field(2, 5), i32_field(1, s), i32_field(1, p), [44, 92], i32_field(1, s), i32_field(1, p), [0, 0, 0]])
     case other:
@@ -414,8 +409,8 @@ def column_chunk_meta(phys: U32, +path: List<&2, String>, codec: Codec, num_valu
   do Result<&1, &1, Error(), Bytes()>:
     path_bytes : Bytes() <- encode_path_list(path, Nil{})
     n_path : U32 = A.length(String, path)
-    # ColumnChunk.file_offset (field 2 = 0) and inline ColumnMetaData (field 3):
-    # type(1), encodings(2)=[PLAIN,RLE], path_in_schema(3), codec(4), num_values(5),
+    # Thrift Compact ColumnChunk.file_offset (field 2 = 0) and ColumnMetaData (field 3):
+    # type(1), encodings(2)=[PLAIN, RLE], path_in_schema(3), codec(4), num_values(5),
     # total_uncompressed_size(6), total_compressed_size(7), data_page_offset(9).
     return join([i64_field(2, 0), [28], i32_field(1, phys), [25, 37, 0, 6, 25], binaries(n_path), path_bytes,
       i32_field(1, codec_id(codec)), i64_field(1, num_values), i64_field(1, uncomp_size), i64_field(1, comp_size),

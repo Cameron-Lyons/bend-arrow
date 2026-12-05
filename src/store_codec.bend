@@ -8,17 +8,8 @@ import ./utf8.bend as Utf8
 import ./sql.bend as SQL
 import ./catalog_meta.bend as CM
 
-# Pure .benddb WAL & checkpoint framing, compact binary delta/snapshot codec,
-# and deterministic WAL replay engine. Zero foreign effects.
 # All integer dispatch uses Bool comparisons or small ADTs (no flat U32 match
 # tables) to keep Bend's compiler memory and stack usage minimal.
-#
-# Frame versions:
-#   BDB1 (49): legacy v1 full-snapshot Arrow IPC frame
-#   BDB2 (50): legacy v2 FNV-1a checksummed full-snapshot Arrow IPC frame
-#   BDB3 (51): legacy v3 FNV-1a checksummed Arrow IPC checkpoint frame
-#   BDB4 (52): v4 FNV-1a checksummed incremental WAL delta frame
-#   BDB5 (53): v5 FNV-1a checksummed compact binary checkpoint frame (with constraints)
 
 def Entries() -> Data:
   List<&2, SQL.Entry>
@@ -31,8 +22,6 @@ type Loaded is Data:
 
 type Snapshot is Data:
   Snapshot{revision: U32, entries: Entries}
-
-# --- Legacy Arrow IPC Catalog Serialization (BDB1/BDB2/BDB3) ---
 
 def pack(entries: Entries) -> F.Outcome(List<&2, List<&2, T.Cell>>):
   match entries:
@@ -64,8 +53,6 @@ def unpack_catalog(t: T.Table) -> F.Outcome(Entries):
       ok = String.eq(n1, "name") && String.eq(k1, "VARCHAR") && String.eq(n2, "stream") && String.eq(k2, "BLOB")
       Bool.pick(F.Outcome(Entries), ok, unpack(rows), Fail{(T.err_inval(), "unexpected Bend database schema")})
     case _: Fail{(T.err_inval(), "unexpected Bend database schema")}
-
-# --- Frame Checksum, Escaping & Scanner ---
 
 type Id is Data:
   Id{high: U32, low: U32}
@@ -315,8 +302,6 @@ def latest(cursor: Cursor) -> F.Outcome(Scan):
   Cursor{f, Scan{+rev, b, ds, seen, rec}} = cursor
   latest_check(U32.is_zero(rev), f, rev, b, ds, seen, rec)
 
-# --- Compact Binary Encoder (accumulates reversed bytes) ---
-
 def push_rev(xs: F.Bytes, acc: F.Bytes) -> F.Bytes:
   match xs:
     case Nil{}: acc
@@ -528,8 +513,6 @@ def encode_catalog_compact(+entries: Entries, metas: CM.MetaList) -> F.Outcome(F
   do Result<&1, &1, U32 & String, F.Bytes>:
     rev : F.Bytes <- push_catalog_entries(entries, metas, push_u32(list_len_u32(SQL.Entry, entries, 0), Nil{}))
     return List.reverse(&2, U32, rev)
-
-# --- Compact Binary Decoder (bounds-checked, count-bomb safe, zero U32 matches) ---
 
 type Dec<A: Data> is Data:
   Dec{val: A, rest: F.Bytes}
@@ -994,8 +977,6 @@ def decode_catalog_compact(+bs: F.Bytes) -> F.Outcome(CatalogState):
     +p1 : Dec<U32> <- read_u32(bs)
     pair : Dec<CatalogState> <- read_catalog_entries(fuel, dv(U32, p1), dr(U32, p1), Nil{}, Nil{})
     expect_eof(CatalogState, pair)
-
-# --- Pure Delta Replay onto CatalogState ---
 
 def drop_entry_step(drop: Bool, entry: SQL.Entry, tail: Entries) -> Entries:
   match drop:

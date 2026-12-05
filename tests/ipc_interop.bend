@@ -6,7 +6,6 @@ import ../src/ipc_write.bend as IPCWriter
 import ../src/parquet_read.bend as ParquetReader
 import ../src/parquet_write.bend as ParquetWriter
 
-# Optional cross-implementation test driver; not needed by the Bend-only suite.
 def decode(format: String, bytes: F.Bytes) -> F.Outcome(T.Table):
   match format:
     case "ipc": IPCReader.decode(bytes)

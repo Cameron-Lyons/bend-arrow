@@ -38,8 +38,6 @@ def result_types(table: T.Table) -> T.Table:
   T.Table{cols, rows} = table
   T.Table{V.finish(cols), rows}
 
-# --- Table Sources, Aliases, and JOIN Parsing ---
-
 type JoinKind is Data:
   InnerJoin{}
   LeftJoin{}
@@ -179,8 +177,6 @@ def split_from_go(fuel: Nat, tokens: L.Tokens, acc: FromAcc, +pd: U32, +cd: U32)
 
 def parse_from(+tokens: L.Tokens) -> L.Checked(FromPlan):
   split_from_go(Succ{List.length(&2, L.Token, tokens)}, tokens, FromAcc{None{}, None{}, Nil{}, Nil{}}, 0, 0)
-
-# --- Optional Table Alias & Source Shape Parsing ---
 
 type SourceShape is Data:
   SrcTable{name: String, alias: Maybe<&2, String>}
@@ -327,8 +323,6 @@ def table_qual(name: String, alias: Maybe<&2, String>) -> Maybe<&2, String>:
     case Some{a}: Some{a}
     case None{}: Some{name}
 
-# --- CTE (WITH) Parsing ---
-
 type CteDef is Data:
   CteDef{name: String, col_names: Maybe<&2, List<&2, String>>, query: L.Tokens}
 
@@ -411,8 +405,6 @@ def apply_cte_cols(table: T.Table, col_names: Maybe<&2, List<&2, String>>) -> L.
         _ : Unit <- P.expect(Unit, names_unique_upper(ns, Nil{}), Unit{}, "duplicate column name in CTE column list")
         renamed : List<&2, T.Column> <- rename_cols(cols, ns)
         return T.Table{renamed, rows}
-
-# --- Subquery Task Collection & Patching (Pure Fuel-Bounded AST Walkers) ---
 
 type SubTask is Data:
   TaskScalar{tokens: L.Tokens}
@@ -763,8 +755,6 @@ def table_to_subval(task: SubTask, table: T.Table) -> L.Checked(SubVal):
             return ValIn{cells, kind}
         case _: L.error(SubVal, "IN subquery must return exactly one column")
 
-# --- JOIN Execution Loop ---
-
 def join_keep_matched(keep: Bool, matched: Bool) -> Bool:
   match keep:
     case True{}: True{}
@@ -796,8 +786,6 @@ def join_rows_go(lrows: T.Rows, +rrows: T.Rows, +null_right: Row, +pred: E.BPred
       do L.Checked<T.Rows>:
         next : T.Rows <- join_one_left(rrows, lrow, pred, outer_row, kind, null_right, False{}, acc)
         join_rows_go(rest, rrows, null_right, pred, outer_row, kind, next)
-
-# --- Query Clause Decomposition ---
 
 type SelectClauses is Data:
   SelectClauses{
@@ -898,8 +886,6 @@ def parse_opt_pred(found: Bool, ts: L.Tokens) -> L.Checked(Maybe<&2, P.Pred>):
       do L.Checked<Maybe<&2, P.Pred>>:
         p : P.Pred <- P.parse_pred_full(ts)
         return Some{p}
-
-# --- Unified Lexicographically-Terminating Query Engine ---
 
 type ExecMode is Data:
   MQuery{}
@@ -1315,8 +1301,6 @@ def exec_sql(fuel: Nat, mode: ExecMode,
                   Nil{}, tables, outer, outer_row, Nil{}, G.ScopedTable{Nil{}, Nil{}}, Nil{},
                   P.Always{True{}}, corr_items, corr_tasks, corr_scope, orow <> rows_rev, pick_out_scope(sel_scope, E.output_scope(outs)))
 
-# --- Public Query Entry Points ---
-
 def raw_query_tokens(tokens: L.Tokens, tables: List<&2, Entry>) -> L.Checked(T.Table):
   do L.Checked<T.Table>:
     o : ExecOut <- exec_sql(128n, MQuery{}, Nil{}, Nil{}, Nil{}, Nil{},
@@ -1333,8 +1317,6 @@ def query(sql: String, tables: List<&2, Entry>) -> L.Checked(T.Table):
   do L.Checked<T.Table>:
     ts : L.Tokens <- L.tokenize(sql)
     query_tokens(ts, tables)
-
-# --- External read_parquet('path') Discovery ---
 
 def add_unique_path(+path: String, +acc: List<&2, String>) -> List<&2, String>:
   Bool.pick(List<&2, String>, List.contains(~String, ~String.eq, acc, path), acc, path <> acc)

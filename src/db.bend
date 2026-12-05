@@ -10,9 +10,6 @@ import ./store_codec.bend as SC
 import ./file_bytes.bend as F
 import ./parquet_read.bend as Parquet
 
-# Connection API for in-memory and crash-safe WAL file-backed Bend databases.
-# Each connection owns one channel slot holding its current catalog and
-# optional transaction snapshot + accumulated incremental WAL deltas.
 def Table() -> Data:
   T.Table
 
@@ -327,8 +324,6 @@ def on_refresh(r: F.Outcome(Session), original: Session, action: Session -> IO(S
     case Fail{err}: IO.pure(Step, Step{original, Fail{err}})
     case Done{s}: action(s)
 
-# An autocommit statement following COMMIT or ROLLBACK starts a new snapshot,
-# including when both statements arrive in one exec call.
 def fresh_action(+s: Session, action: Session -> IO(Step)) -> IO(Step):
   do IO<Step>:
     r : F.Outcome(Session) <- refresh(s)

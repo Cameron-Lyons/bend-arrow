@@ -66,8 +66,6 @@ def metadata_key(r: F.Region, pos: U32, length: U32, unsupported: String) -> F.R
         bs : F.Bytes <- F.suffix(r, (pos + 4 : U32))
         F.check(Bool.not(ascii_equal(key, bs, length)), "unsupported metadata key " ++ key)
 
-# T.Table has no metadata slots. Check every key/value reference and string
-# boundary without copying application payloads (which may contain any bytes).
 def metadata_entries(n: Nat, +r: F.Region, +pos: U32, +unsupported: String) -> F.R(Unit):
   match n:
     case 0n: Done{Unit{}}
@@ -272,8 +270,6 @@ type Pair64 is Data:
 def Pairs() -> Data:
   List<&2, Pair64>
 
-# Both FieldNode and Buffer are pairs of little-endian signed 64-bit values.
-# F.word checks that a length or offset fits the reader's U32 representation.
 def pairs.go(n: Nat, +bs: F.Bytes, acc: Pairs) -> F.R(Pairs):
   match n:
     case 0n: Done{List.reverse(&2, Pair64, acc)}
@@ -294,8 +290,6 @@ def pairs(r: F.Region, v: F.Vector) -> F.R(Pairs):
 def Buffers() -> Data:
   List<&2, ArrayData.Buffer>
 
-# Buffers occur in schema order. Advance through the body once, skipping the
-# padding between buffers, and give each decoder only its declared bytes.
 # Zero-length buffers (including {offset: 0, length: 0}) emit an empty buffer
 # without advancing the body cursor.
 def buffers(refs: Pairs, bs: F.Bytes, +prev_offset: U32, +prev_end: U32, +body_len: U32) -> F.R(Buffers):
@@ -602,8 +596,6 @@ def empty_rows_n(n: Nat, acc: Rows) -> Rows:
     case 0n: acc
     case 1n+k: empty_rows_n(k, Nil{} <> acc)
 
-# A zero-column batch can advertise any row count in a few metadata bytes.
-# Bound that expansion while preserving empty rows from ordinary streams.
 def batch_rows(fields: Fields, nodes: Pairs, bs: Buffers, +n: U32, reg: D.Registry) -> F.R(Rows):
   match fields:
     case Nil{}:
@@ -616,8 +608,6 @@ def batch_rows(fields: Fields, nodes: Pairs, bs: Buffers, +n: U32, reg: D.Regist
 type Batch is Data:
   Batch{n: U32, nodes: Pairs, buffers: Buffers}
 
-# Keep a view of the incoming list. Each buffer is bounded by body_len before
-# extraction, so framing does not need to copy a whole record batch.
 type Body is Data:
   Body{bytes: F.Bytes, length: U32}
 
@@ -645,7 +635,6 @@ def message(+meta: F.Region, +remaining: F.Bytes) -> F.R(Frame):
     root : U32 <- F.indirect(meta, 0)
     +o : F.Object <- F.object(meta, root)
     +version : U32 <- F.scalar(o, 0, 2)
-    # V4 and V5 share the wire layout for the supported types.
     F.check(U32.is_eq(version, 3) || U32.is_eq(version, 4), "expected V4 or V5 metadata")
     # Arrow 0.17 signaled compressed V4 bodies through a message-level key.
     metadata(o, 4, Bool.pick(String, U32.is_eq(version, 3), "ARROW:experimental_compression", ""))
@@ -690,7 +679,6 @@ def next_mode(+bs: F.Bytes, require_eof: Bool) -> F.R(Frame):
 def next(+bs: F.Bytes) -> F.R(Frame):
   next_mode(bs, True{})
 
-# Build a plain Field tree for dictionary value decoding (supports logical and nested dictionaries).
 def plain_fields_of(+depth: Nat, sfs: List<&2, T.StructField>, dt: Maybe<&2, T.DataType>, name: String, nullable: Bool) -> Fields:
   match depth sfs dt:
     case 0n _ _: Nil{}
@@ -794,7 +782,6 @@ def decode(+bytes: List<&2, U32>) -> Result<&1, &1, (U32 & String), T.Table>:
     f : Frame <- next(bytes)
     first(f, U32.to_nat(total))
 
-# Arrow IPC random-access File format (ARROW1\0\0 ... Footer + footer_len + ARROW1).
 type Block is Data:
   Block{offset: U32, meta_len: U32, body_len: U32}
 
@@ -920,7 +907,6 @@ def decode_file(+bytes: List<&2, U32>) -> Result<&1, &1, (U32 & String), T.Table
     foot_len : U32 <- F.at(r, (total - 10 : U32), 4)
     decode_file_footer_body(r, total, foot_len)
 
-# Streaming helpers for incremental disk-backed IPC reading (one message at a time).
 type PrefixInfo is Data:
   PrefixEnd{}
   PrefixMsg{header_bytes: U32, meta_len: U32}

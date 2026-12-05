@@ -6,10 +6,6 @@ import ./catalog_meta.bend as CM
 import ./table.bend as T
 import ./sql.bend as SQL
 
-# Crash-safe transactional .benddb storage backed by native POSIX fsync(2),
-# flock(2) on <path>.lock, atomic rename(2), unlink(2), and directory fsync.
-# All pure framing, delta encoding, and WAL replay live in src/store_codec.bend.
-
 def Entries() -> Data:
   SC.Entries
 
@@ -48,8 +44,6 @@ def delta_frame(base: U32, nonce: SC.Id, payload: F.Bytes) -> F.Bytes:
 
 def compact_checkpoint(target_rev: U32, nonce: SC.Id, payload: F.Bytes) -> F.Bytes:
   SC.compact_checkpoint(target_rev, nonce, payload)
-
-# --- Advisory POSIX flock(2) on <path>.lock ---
 
 def lock_path(path: String) -> String:
   path ++ ".lock"
@@ -93,9 +87,6 @@ def run_read_locked(-R: Type, pair: File & F.Outcome(Unit), action: Unit -> IO(F
         PS.unlock_and_close(lf)
         return res
 
-# Readers take LOCK_SH when <path>.lock exists; if no lockfile exists (e.g. a
-# read-only directory or legacy .benddb), read directly since frames are
-# checksummed and checkpoints replace atomically via rename(2).
 def open_read_lock(-R: Type, opened: F.Outcome(File), action: Unit -> IO(F.Outcome(R))) -> IO(F.Outcome(R)):
   match opened:
     case Fail{_}: action(Unit{})
@@ -108,8 +99,6 @@ def with_read_lock(-R: Type, path: String, action: Unit -> IO(F.Outcome(R))) -> 
   do IO<F.Outcome(R)>:
     opened : F.Outcome(File) <- File.open(lock_path(path), "r")
     open_read_lock(R, opened, action)
-
-# --- Incremental File Scanner ---
 
 def scan_chunk(bytes: F.Outcome(F.Bytes), cursor: SC.Cursor, wanted: SC.Id) -> F.Outcome(Maybe<&2, SC.Cursor>):
   match bytes:
@@ -178,8 +167,6 @@ def load(path: String) -> IO(F.Outcome(SC.Snapshot)):
   do IO<F.Outcome(SC.Snapshot)>:
     r : F.Outcome(SC.Scan) <- scan_file(path, SC.Id{0, 0})
     return snapshot_result(r)
-
-# --- Durable Transactional Commit (BDB4 Incremental WAL + BDB2 Legacy) ---
 
 type Commit is Type:
   Saved{}
@@ -256,8 +243,6 @@ def locked_append(+path: String, base: U32, +id: SC.Id, frame: F.Bytes, is_resum
     scanned : F.Outcome(SC.Scan) <- scan_file_unlocked(path, id)
     commit_after_scan(scanned, is_resume, path, base, id, frame)
 
-# Verify target path is writable (creating empty file if absent) before taking
-# <path>.lock so read-only files fail cleanly with EACCES without side effects.
 def precheck_writable(opened: F.Outcome(File), +path: String, base: U32, id: SC.Id, frame: F.Bytes, is_resume: Bool) -> IO(Commit):
   match opened:
     case Fail{err}: IO.pure(Commit, Unwritten{err})
@@ -312,8 +297,6 @@ def commit(path: String, base: U32, entries: Entries) -> IO(Commit):
 
 def resume(+id: SC.Id, +path: String, +base: U32, entries: Entries) -> IO(Commit):
   append_frame(prepare_ipc_frame(SC.serialize(entries), base, id), Done{id}, path, base, True{})
-
-# --- Crash-Safe Atomic Compaction (VACUUM) via fsync + rename + fsync_dir ---
 
 def cleanup_fail(-A: Type, tmp: String, err: U32 & String) -> IO(F.Outcome(A)):
   do IO<F.Outcome(A)>:
@@ -388,9 +371,6 @@ def compact_latest_writable(opened: F.Outcome(File), +path: String) -> IO(F.Outc
         File.close(f)
         with_write_lock(F.Outcome(SC.Loaded), path, _ => compact_latest_locked(path), err => Fail{err})
 
-# Race-free VACUUM: verifies writability, acquires LOCK_EX, materializes the
-# latest committed state on disk, writes an fsync'd BDB5 checkpoint temp file,
-# atomically renames it into place, and fsyncs the parent directory.
 def compact_latest(+path: String) -> IO(F.Outcome(SC.Loaded)):
   do IO<F.Outcome(SC.Loaded)>:
     opened : F.Outcome(File) <- File.open(path, "r+")

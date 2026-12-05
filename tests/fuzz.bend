@@ -14,9 +14,6 @@ import ../src/sql.bend as SQL
 import ../src/catalog_meta.bend as CM
 import ../src/store_codec.bend as SC
 
-# Deterministic seeded adversarial fuzz & property suite for bend-arrow v1.0.0.
-# 100% pure (zero foreign effects, zero unsafe annotations, ALL PROOFS CHECK).
-
 def assert(ok: Bool, msg: String) -> IO(Unit):
   match ok:
     case True{}: IO.pure(Unit, Unit{})
@@ -32,7 +29,6 @@ def keep_or_stop(ok: Bool, next: Unit -> U32) -> U32:
     case True{}: next(Unit{})
     case False{}: 0
 
-# Xorshift32 PRNG (deterministic, pure, never returns 0).
 def next_rng(+s: U32) -> U32:
   +s1 = U32.xor(s, (s << 13n : U32))
   +s2 = U32.xor(s1, (s1 >> 17n : U32))
@@ -90,8 +86,6 @@ def check_bytes_done(r: F.Outcome(F.Bytes), want: F.Bytes) -> Bool:
     case Done{got}: bytes_eq(got, want)
     case Fail{_}: False{}
 
-# --- 1. Compression Codecs (Snappy, GZIP, ZSTD) Fuzz + Round-Trip Property ---
-
 def fuzz_codecs_loop(iters: Nat, +seed: U32) -> U32:
   match iters:
     case 0n: seed
@@ -101,14 +95,12 @@ def fuzz_codecs_loop(iters: Nat, +seed: U32) -> U32:
       +g = rand_bytes(U32.to_nat(len), s1)
       +raw = gb_bytes(g)
       +s2 = next_rng(gb_seed(g))
-      # Round-trip property across Snappy, GZIP, ZSTD
       +sn_enc = Snappy.encode(raw)
       +gz_enc = Gzip.encode(raw)
       +zs_enc = Zstd.encode(raw)
       ok_rt = check_bytes_done(Snappy.decode(len, sn_enc), raw)
         && check_bytes_done(Gzip.decode(len, gz_enc), raw)
         && check_bytes_done(Zstd.decode(len, zs_enc), raw)
-      # Malformed random inputs & bit-flipped compressed frames must never crash
       +pos = U32.to_nat((s2 .&. 31 : U32))
       ok_adv = is_total(F.Bytes, Snappy.decode(len, raw))
         && is_total(F.Bytes, Gzip.decode(len, raw))
@@ -122,7 +114,6 @@ def fuzz_codecs_loop(iters: Nat, +seed: U32) -> U32:
       keep_or_stop(ok_rt && ok_adv, _ => fuzz_codecs_loop(k, s2))
 
 def fuzz_codecs(seed: U32) -> IO(U32):
-  # Also test repetitive compressible data (exercises LZ77/Huffman/FSE match paths)
   +rep : F.Bytes = List.concat(&2, U32, [
     [65, 66, 67, 68, 65, 66, 67, 68, 65, 66, 67, 68, 65, 66, 67, 68],
     [65, 66, 67, 68, 69, 70, 71, 72, 65, 66, 67, 68, 69, 70, 71, 72],
@@ -136,8 +127,6 @@ def fuzz_codecs(seed: U32) -> IO(U32):
     assert(check_bytes_done(Zstd.decode(rlen, Zstd.encode(rep)), rep), "ZSTD repetitive round-trip failed")
     assert(U32.is_ne(out, 0), "codec fuzz loop failed")
     return out
-
-# --- 2. Arrow IPC Stream & File + Parquet / Thrift / Dremel Fuzzing ---
 
 def sample_table() -> T.Table:
   cols : List<&2, T.Column> = [
@@ -193,7 +182,6 @@ def fuzz_ipc_and_parquet_loop(iters: Nat, +seed: U32, +ipc_s: F.Bytes, +ipc_f: F
       +s2 = next_rng(gb_seed(g))
       +pos = U32.to_nat((s2 .&. 255 : U32))
       +mask = (((s2 >> 8n) .&. 255 : U32) .|. 1 : U32)
-      # Magic-prefixed adversarial inputs
       arrow_rnd = List.concat(&2, U32, [[65, 82, 82, 79, 87, 49, 0, 0], rnd, [65, 82, 82, 79, 87, 49]])
       par_rnd = List.concat(&2, U32, [[80, 65, 82, 49], rnd, [80, 65, 82, 49]])
       ok = is_total(T.Table, IpcR.decode(rnd))
@@ -231,8 +219,6 @@ def fuzz_ipc_and_parquet(seed: U32) -> IO(U32):
     +out : U32 = fuzz_ipc_and_parquet_loop(35n, seed, ipc_s, ipc_f, pq_sn, pq_gz, pq_zs)
     assert(U32.is_ne(out, 0), "IPC/Parquet fuzz loop failed")
     return out
-
-# --- 3. SQL Lexer, Parser & Query Engine Fuzzing ---
 
 def sql_vocab() -> List<&2, String>:
   ["SELECT", "FROM", "WHERE", "JOIN", "LEFT", "INNER", "OUTER", "ON", "GROUP", "BY",
@@ -319,8 +305,6 @@ def fuzz_sql(seed: U32) -> IO(U32):
     assert(U32.is_ne(out, 0), "SQL fuzz loop failed")
     return out
 
-# --- 4. WAL store_codec Adversarial & Count-Bomb Fuzzing ---
-
 def fuzz_wal_loop(iters: Nat, +seed: U32, +valid_bdb4: F.Bytes, +valid_bdb5: F.Bytes) -> U32:
   match iters:
     case 0n: seed
@@ -332,7 +316,6 @@ def fuzz_wal_loop(iters: Nat, +seed: U32, +valid_bdb4: F.Bytes, +valid_bdb5: F.B
       +s2 = next_rng(gb_seed(g))
       +pos = U32.to_nat((s2 .&. 255 : U32))
       +mask = (((s2 >> 8n) .&. 255 : U32) .|. 1 : U32)
-      # Framed random BDB4 & BDB5 payloads with valid checksums (tests inner binary decoders!)
       f4 = SC.delta_frame(0, SC.Id{s1, s2}, rnd)
       f5 = SC.compact_checkpoint(1, SC.Id{s2, s1}, rnd)
       ok = is_total(SC.Loaded, SC.decode_file(rnd))
@@ -356,7 +339,6 @@ def fuzz_wal(seed: U32) -> IO(U32):
     CM.DeltaUpdate{"tbl", [CM.RowPatch{0, [CM.CellPatch{1, T.Utf8{"beta"}}]}]},
     CM.DeltaDelete{"tbl", [1]}
   ]
-  # Count-bomb payloads claiming 0xFFFFFFFF entries in 8 bytes — must reject immediately via fuel budget!
   +bomb1 : F.Bytes = [255, 255, 255, 255, 1, 0, 0, 0]
   bomb2 : F.Bytes = [1, 0, 0, 0, 2, 255, 255, 255, 255]
   bomb3 : F.Bytes = [1, 0, 0, 0, 3, 1, 0, 0, 0, 97, 255, 255, 255, 255]

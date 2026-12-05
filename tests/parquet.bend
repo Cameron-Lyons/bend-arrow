@@ -46,8 +46,6 @@ def bytes_eq(c: T.Cell, want: Files.Bytes) -> Bool:
     case T.Bytes{bs}: same_bytes(bs, want)
     case _: False{}
 
-# The fixtures were written by PyArrow with its default Snappy and dictionary
-# encodings. The first column is required; all other columns are optional.
 def expected_row(i: U32, c0: T.Cell, c1: T.Cell, c2: T.Cell, c3: T.Cell) -> Bool:
   match i:
     case 0: signed_eq(c0, 4294967295, 4294967294) && is_null(c1) && signed_eq(c2, 256, 1) && bytes_eq(c3, [0, 255])
@@ -127,17 +125,12 @@ def legacy_rows(rows: List<&2, List<&2, T.Cell>>) -> Bool:
         && legacy_row(r3, "Ada", False{}, 0) && legacy_row(r4, "Eli", True{}, 3)
     case _: False{}
 
-# Captured from the original DuckDB 1.5.6 round-trip example. Its optional
-# score column stores four definition levels in a padded 256-value packed run.
 def legacy_scores(table: T.Table) -> Bool:
   match table:
     case T.Table{c1 <> c2 <> Nil{}, rows}:
       col_eq(c1, "name", "VARCHAR") && col_eq(c2, "score", "INTEGER") && legacy_rows(rows)
     case _: False{}
 
-# PyArrow 26.0.1, data_page_version=2.0, Snappy, three row groups of 12 and four rows per page.
-# The plain string values compress. The short required, dictionary ID and RLE
-# boolean pages are explicitly stored uncompressed in the same Snappy file.
 def v2_row(i: U32, row: List<&2, T.Cell>) -> Bool:
   match i row:
     case 0 T.Null{} <> T.Null{} <> T.Null{} <> Nil{}: True{}
@@ -173,8 +166,7 @@ def test_v2() -> IO(Unit):
     +v2 : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/data-page-v2.parquet"))
     table : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(v2)))
     expect(v2_table(table), "Data Page V2 levels, compression, encoding, or row-group order changed")
-    # In the first (required) column page, offsets 14, 16 and 22 carry the
-    # zigzag-encoded num_nulls, num_rows and repetition_levels_byte_length.
+    # Offsets 14, 16, and 22 in the first column page hold zigzag-encoded num_nulls, num_rows, and repetition_levels_byte_length.
     expect(failed(T.Table, Reader.decode(change_byte(v2, 14, 2))), "an inconsistent V2 null count was accepted")
     expect(failed(T.Table, Reader.decode(change_byte(v2, 16, 2))), "an inconsistent V2 row count was accepted")
     expect(failed(T.Table, Reader.decode(change_byte(v2, 22, 2))), "flat V2 repetition levels were accepted")
@@ -192,8 +184,6 @@ def checksum_rows(table: T.Table) -> Bool:
         && U32.is_eq(h3, 4294967295) && U32.is_eq(l3, 4294967294) && String.eq(s3, "apricot")
     case _: False{}
 
-# PyArrow 26.0.1, Snappy, V2, write_page_checksum=True. Each mutation
-# changes a value without changing its encoded size or the number of rows.
 def test_checksums() -> IO(Unit):
   do IO<Unit>:
     +raw : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/page-checksums.parquet"))
@@ -231,7 +221,6 @@ def level_variants(n: Nat) -> Bool:
     case 0n: True{}
     case 1n+ +p:
       +bits = level_pattern(8n, U32.from_nat(p))
-      # Mixed and uniform blocks in both directions, followed by a short tail.
       combined = List.concat(&2, U32, [List.replicate(U32, 16n, 1), bits, bits, List.replicate(U32, 8n, 0), [1, 0, 1]])
       level_tails(bits) && level_roundtrip(combined) && level_variants(p)
 
@@ -269,8 +258,7 @@ def test_levels() -> IO(Unit):
     expect(nullable_table(bits, table), "Parquet hybrid validity round trip changed rows")
 
 def test_snappy() -> IO(Unit):
-  # A 128-byte literal, two long-distance copies spanning checkpoints, and
-  # two overlapping copies. The commands use all three Snappy offset widths.
+  # Raw Snappy stream: 128-byte literal, two checkpoint-spanning copies, and two overlapping copies across all three offset widths.
   +prefix = ascending(128n, 0)
   input = List.concat(&2, U32, [[137, 2, 240, 127], prefix, [246, 128, 0, 255, 128, 0, 0, 0, 13, 2, 1, 1]])
   expected = List.concat(&2, U32, [prefix, ascending(126n, 0), [124, 125, 124, 125, 124, 125, 124, 124, 124, 124, 124]])
@@ -319,12 +307,10 @@ def encrypted_error(r: Files.Outcome(T.Table)) -> Bool:
     case _: False{}
 
 def test_thrift_and_metadata_edges() -> IO(Unit):
-  # Thrift Compact list<bool> uses 1=true and 0=false; byte 2 is invalid in a list.
   bool_list : Files.Bytes = [25, 66, 1, 0, 1, 0, 0]
   bad_bool_list : Files.Bytes = [25, 18, 2, 0]
-  # Field 1: empty MAP; field 2: MAP<i32,bool> of 2 entries; field 3: UUID (16 bytes); field 4: i32(42).
+  # Thrift Compact struct: field 1 empty MAP, field 2 MAP<i32, bool> (2 entries), field 3 16-byte UUID, field 4 i32(42).
   map_and_uuid = List.concat(&2, U32, [[27, 0, 27, 2, 82, 2, 0, 4, 1, 29], ascending(16n, 0), [21, 84, 0]])
-  # Valid Parquet file whose ColumnMetaData explicitly sets dictionary_page_offset = 0.
   +page_bytes = Writer.data_page(1, Writer.join([Writer.le32(2), [2, 1], Writer.le32(42)]))
   +chunk_size = Writer.byte_count(page_bytes, 0)
   chunk = Writer.join([Writer.i64_field(2, 0), [28], Writer.i32_field(1, 1), [25, 37, 0, 6, 25, 24, 1, 110],
@@ -334,7 +320,6 @@ def test_thrift_and_metadata_edges() -> IO(Unit):
   +dict_zero_foot = Writer.join([[21, 2, 25], Writer.structs(2), [72, 6, 115, 99, 104, 101, 109, 97, 21, 2, 0],
     Writer.leaf(A.Integer{32, True{}}, [1, 110]), [22, 2, 25], group, [0]])
   dict_zero_pq = Writer.join([Writer.magic(), page_bytes, dict_zero_foot, Writer.le32(Writer.byte_count(dict_zero_foot, 0)), Writer.magic()])
-  # Zero-row-group Parquet file with and without FileMetaData.encryption_algorithm (field 8).
   +plain_zero_foot = Writer.join([[21, 2, 25], Writer.structs(2), [72, 6, 115, 99, 104, 101, 109, 97, 21, 2, 0],
     Writer.leaf(A.Integer{32, True{}}, [1, 110]), [22, 0, 25, 12, 0]])
   plain_zero_pq = Writer.join([Writer.magic(), plain_zero_foot, Writer.le32(Writer.byte_count(plain_zero_foot, 0)), Writer.magic()])

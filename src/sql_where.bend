@@ -4,7 +4,6 @@ import ./sql_parse.bend as P
 import ./sql_eval.bend as E
 import ./table.bend as T
 
-# Re-export comparison helpers for sql_order.bend and catalog_rows.bend.
 def cmp_int(ah: U32, al: U32, bh: U32, bl: U32) -> Cmp:
   E.cmp_int(ah, al, bh, bl)
 

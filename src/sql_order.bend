@@ -56,7 +56,6 @@ def directed(order: Cmp, descending: Bool) -> Cmp:
     case GT{} True{}: LT{}
     case same _: same
 
-# Bound keys in a column share a physical type. NULL sorts last in either direction.
 def cell_order(x: T.Cell, y: T.Cell, descending: Bool) -> Cmp:
   match x y:
     case T.Null{} T.Null{}: EQ{}

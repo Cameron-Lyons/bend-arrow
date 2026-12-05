@@ -7,7 +7,6 @@ import ./ipc_write.bend as Writer
 import ./ipc_read.bend as Reader
 import ./ipc_dictionary.bend as D
 
-# The affine value owns its materialized result independently of a connection.
 type Stream is Type:
   Stream{table: T.Table}
 
@@ -74,7 +73,6 @@ def read(path: String) -> IO(F.Outcome(Stream)):
     table : F.Outcome(T.Table) <- read_table(path)
     return wrap(table)
 
-# Arrow IPC random-access File format (.arrow / .feather).
 def decode_file_table(r: F.Outcome(F.Bytes)) -> F.Outcome(T.Table):
   match r:
     case Fail{err}: Fail{err}
@@ -96,7 +94,6 @@ def read_file(path: String) -> IO(F.Outcome(Stream)):
 def write_file(stream: Stream, path: String) -> IO(F.Outcome(Unit)):
   write_file_table(to_table(stream), path)
 
-# Incremental streaming writer supporting both IPC Stream and IPC File formats.
 type Format is Data:
   StreamFormat{}
   FileFormat{}
@@ -230,7 +227,6 @@ def finish_writer(writer: FileWriter) -> IO(F.Outcome(Unit)):
     case StreamFormat{}: finish_writer_tail(file, Done{Writer.eos_marker()})
     case FileFormat{}: finish_writer_tail(file, finish_file_tail(cols, blocks_rev, off))
 
-# Incremental streaming reader supporting both IPC Stream and IPC File formats.
 type ReadCursor is Data:
   StreamCursor{pos: U32, size: U32}
   FileCursor{blocks: List<&2, Reader.Block>}
@@ -461,7 +457,6 @@ def open_reader_opened(opened: F.Outcome(File)) -> IO(F.Outcome(FileReader)):
 def open_reader(path: String) -> IO(F.Outcome(FileReader)):
   IO.bind(F.Outcome(File), F.Outcome(FileReader), File.open(path, "r"), open_reader_opened)
 
-# Incremental next_batch for FileCursor and StreamCursor.
 def next_file_batch_decoded(file: File, r: F.Outcome(Reader.Rows), +fields: Reader.Fields, reg: D.Registry, rest: List<&2, Reader.Block>) -> IO(F.Outcome(ReadBatch)):
   match r:
     case Fail{err}:

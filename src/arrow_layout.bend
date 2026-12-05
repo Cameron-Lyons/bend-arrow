@@ -7,7 +7,6 @@ def Bytes() -> Data:
 def Outcome(-A: Type) -> Type:
   Result<&1, &1, (U32 & String), A>
 
-# Flat Arrow types supported by the IPC reader and writer.
 type Physical is Data:
   Integer{width: U32, signed: Bool}
   Real{width: U32}

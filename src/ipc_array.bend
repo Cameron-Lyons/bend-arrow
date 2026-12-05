@@ -10,8 +10,6 @@ def Cells() -> Data:
 def Bools() -> Data:
   List<&2, Bool>
 
-# Views share the stream's list tails. Every decoder checks its descriptor's
-# length before consuming bytes, independently of any following buffer.
 type Buffer is Data:
   Buffer{bytes: F.Bytes, length: U32}
 
@@ -19,8 +17,6 @@ type Validity is Data:
   AllValid{count: U32}
   Bitmap{flags: Bools}
 
-# The row count is bounded by the value buffer before any flags are allocated.
-# Count nulls while unpacking so validity checks need only one pass.
 def bits_counted(n: Nat, left: U32, bs: F.Bytes, +word: U32, +nulls: U32, acc: Bools) -> F.R(Bools & U32):
   match n left:
     case 0n _: Done{(List.reverse(&2, Bool, acc), nulls)}
@@ -94,7 +90,6 @@ def fixed_size(p: A.Physical) -> U32:
     case A.Real{w}: (w / 8 : U32)
     case _: 0
 
-# Decode one fixed-width value and return its tail in a single step.
 type FixedStep is Data:
   FixedStep{hi: U32, lo: U32, rest: F.Bytes}
 
@@ -193,8 +188,8 @@ def var_cell(text: Bool, valid: Bool, bs: F.Bytes) -> F.R(T.Cell):
         s : String <- UTF8.decode(bs)
         return T.Utf8{s}
 
-# Null slots may span arbitrary bytes. Advance over them without allocating a
-# copied value that will immediately be discarded.
+# Arrow null variable-width slots may span arbitrary bytes. Drop them without
+# copying bytes only to discard them.
 def value_span(valid: Bool, bs: F.Bytes, n: U32) -> F.R(F.Span):
   match valid:
     case True{}: F.split(bs, n)
@@ -267,7 +262,6 @@ def var_values(text: Bool, +n: U32, nulls: U32, validity_bytes: Buffer, offsets:
   Buffer{obs, +length} = offsets
   var_values_go(U32.is_zero(n) && U32.is_zero(length), text, n, nulls, validity_bytes, obs, length, data)
 
-# Logical fixed-width types: Date32 (4B LE), Timestamp (8B LE), Decimal128 (16B LE).
 def date32_cell(valid: Bool, lo: U32) -> T.Cell:
   match valid:
     case False{}: T.Null{}
@@ -391,7 +385,6 @@ def decimal128_values(+n: U32, nulls: U32, validity_bytes: Buffer, data: Buffer)
     valid : Validity <- validity(validity_bytes, n, nulls)
     dec128_for(valid, bs)
 
-# Offsets buffer decoder for List and Map arrays (n + 1 non-negative monotonic i32 offsets).
 type OffAcc is Data:
   OffAcc{prev: U32, bs: F.Bytes, acc: List<&2, U32>}
 
@@ -437,7 +430,6 @@ def offsets_values(+n: U32, offsets: Buffer) -> F.R(List<&2, U32>):
   Buffer{obs, +length} = offsets
   offsets_branch(U32.is_zero(n) && U32.is_zero(length), n, obs, length)
 
-# Generic cell slicing helpers for List and Map reconstruction.
 def drop_items(-A: Data, xs: List<&2, A>, n: U32) -> F.R(List<&2, A>):
   match xs n:
     case rest 0: Done{rest}
@@ -495,7 +487,6 @@ def slice_list_cells(v: Validity, offs: List<&2, U32>, child_cells: Cells) -> F.
         slice_list_for(v, first, rest, pool)
     case Nil{}: F.fail(Cells, "missing list offsets")
 
-# Map reconstruction from offsets + zipped (key, value) entries.
 def zip_entries_go(ks: Cells, vs: Cells, acc: List<&2, T.MapEntry>) -> F.R(List<&2, T.MapEntry>):
   match ks vs:
     case Nil{} Nil{}: Done{List.reverse(&2, T.MapEntry, acc)}
@@ -545,7 +536,6 @@ def slice_map_cells(v: Validity, offs: List<&2, U32>, keys: Cells, vals: Cells) 
         slice_map_for(v, first, rest, pool)
     case Nil{}: F.fail(Cells, "missing map offsets")
 
-# Struct reconstruction from transposed child columns + validity mask.
 def empty_structs_all(n: Nat, acc: Cells) -> Cells:
   match n:
     case 0n: acc

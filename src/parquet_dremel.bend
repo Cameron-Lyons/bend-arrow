@@ -3,9 +3,6 @@ import ./table.bend as T
 import ./arrow_layout.bend as A
 import ./parquet_wire.bend as W
 
-# Shared Parquet Dremel schema tree, level bit-width, big-endian Decimal128,
-# shredding (write) and reassembly (read) for flat, logical, and nested types.
-
 def bit_width(max_level: U32) -> U32:
   match max_level:
     case 0: 0
@@ -137,7 +134,6 @@ def collect_leaves_go(+depth: Nat, fs: List<&2, SchemaField>, node: Maybe<&2, Sc
 def collect_leaves(node: SchemaNode) -> List<&2, LeafSpec>:
   List.reverse(&2, LeafSpec, collect_leaves_go(64n, Nil{}, Some{node}, Nil{}))
 
-# Build SchemaNode from T.DataType for Parquet writing.
 def physical_of(dt: T.DataType) -> U32:
   match dt:
     case T.TBoolean{}: 0
@@ -237,7 +233,6 @@ def schema_from_dtype(+name: String, dt: T.DataType, nullable: Bool) -> W.R(Sche
     o : BuildOut <- build_node_go(64n, Nil{}, Some{dt}, name, nullable, [name], 0, 0, Nil{}, 0)
     unwrap_bo_node(o)
 
-# 128-bit big-endian two's-complement Decimal conversions for Parquet.
 def sign_ext_byte(b: U32) -> U32:
   Bool.pick(U32, U32.is_ge(b, 128), 4294967295, 0)
 
@@ -280,13 +275,11 @@ def push_be32(+w: U32, acc: W.Bytes) -> W.Bytes:
 def dec128_to_be16_push(a: U32, b: U32, c: U32, d: U32, acc: W.Bytes) -> W.Bytes:
   push_be32(d, push_be32(c, push_be32(b, push_be32(a, acc))))
 
-# Exact signed 64-bit multiplication by 1000 (for Timestamp Second -> Millisecond in Parquet).
 def add64_carry(+a: U32, +b: U32) -> U32 & U32:
   +s = (a + b : U32)
   (s, Bool.pick(U32, U32.is_lt(s, a), 1, 0))
 
 def mul_u32_1000(+x: U32) -> U32 & U32:
-  # Split 32-bit x into 16-bit hi/lo so 16-bit * 1000 never overflows 32 bits.
   +lo16 = (x .&. 65535 : U32)
   +hi16 = (x >> 16n : U32)
   +p0 = (lo16 * 1000 : U32)
@@ -327,10 +320,6 @@ def ts_sec_to_ms(+hi: U32, +lo: U32) -> W.R(U32 & U32):
   borrow = Bool.pick(U32, neg && U32.is_ne(lo, 0), 1, 0)
   +abs_hi = Bool.pick(U32, neg, (0 - hi - borrow : U32), hi)
   ts_sec_to_ms_unsigned(abs_hi, abs_lo, neg)
-
-# ============================================================================
-# DREMEL SHREDDING (WRITE)
-# ============================================================================
 
 type LeafAcc is Data:
   LeafAcc{reps_rev: W.Bytes, defs_rev: W.Bytes, vals_rev: List<&2, T.Cell>}
@@ -477,10 +466,6 @@ def shred_rows_go(rows: List<&2, T.Cell>, +node: SchemaNode, state: W.R(List<&2,
 
 def shred_column(+node: SchemaNode, cells: List<&2, T.Cell>) -> W.R(List<&2, LeafStream>):
   shred_rows_go(cells, node, Done{empty_leaf_accs(U32.to_nat(leaf_count(node)), Nil{})})
-
-# ============================================================================
-# DREMEL REASSEMBLY (READ)
-# ============================================================================
 
 type LeafItem is Data:
   LeafItem{rep: U32, def_lvl: U32, val: T.Cell}

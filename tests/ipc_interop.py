@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Optional PyArrow interoperability checks against a compiled Bend driver.
+"""Run optional PyArrow interoperability checks against a compiled Bend driver.
 
     bend tests/ipc_interop.bend -o build/ipc-interop
     python tests/ipc_interop.py build/ipc-interop
 
-Requires PyArrow; the normal Bend test suite has no Python dependency. A JS
-driver also works after compiling with -o build/ipc-interop.mjs:
+This script requires PyArrow; the Bend test suite has no Python dependency.
+A JavaScript driver works after compiling with -o build/ipc-interop.mjs:
 python tests/ipc_interop.py node tests/ipc_interop.mjs build/ipc-interop.mjs
 """
 
@@ -27,7 +27,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 
 def scalar_table():
-    """Every supported flat physical type, including exact integer/float edges."""
+    """Build a table covering every supported flat physical type and edge value."""
     specs = [("bool", pa.bool_(), [False, True, None])]
     for width in (8, 16, 32, 64):
         for signed in (True, False):
@@ -50,7 +50,7 @@ def scalar_table():
 
 
 def logical_nested_table(include_arrow_only_ts=True):
-    """Logical (date32, timestamp, decimal128) and nested (list, struct, map) types."""
+    """Build a table covering logical (date32, timestamp, decimal128) and nested (list, struct, map) types."""
     cols = {
         "d": pa.array([datetime.date(1970, 1, 1), datetime.date(2026, 12, 5),
                        datetime.date(1969, 12, 31), datetime.date(1900, 1, 1), None],
@@ -100,7 +100,7 @@ def plain(table):
 
 
 def types_compatible(t1, t2):
-    """Compare Arrow types ignoring List/Map internal child names (item vs element, entries vs key_value)."""
+    """Compare Arrow types while ignoring List and Map child field names."""
     if pa.types.is_list(t1) and pa.types.is_list(t2):
         return (t1.value_field.nullable == t2.value_field.nullable
                 and types_compatible(t1.value_type, t2.value_type))
@@ -149,8 +149,6 @@ def equivalent(expected, actual, label, strict_schema=True):
 def write_ipc(path, table, version, legacy=False):
     options = pa.ipc.IpcWriteOptions(metadata_version=version, use_legacy_format=legacy)
     with pa.ipc.new_stream(path, table.schema, options=options) as writer:
-        # Include empty batches and non-byte-aligned slices of validity/boolean
-        # buffers; each variable-width slice also starts at a nonzero offset.
         for batch in table.to_batches(max_chunksize=17):
             writer.write_batch(batch.slice(0, 0))
             split = min(7, batch.num_rows)
@@ -202,7 +200,6 @@ def main():
                         raise AssertionError(f"{path.name}: expected Parquet codec {want_comp}, got {got_comp}")
             count += 1
 
-        # 1. Scalar Arrow IPC streams (V4 legacy, V4, V5) + IPC file (.arrow)
         for version, legacy in ((pa.ipc.MetadataVersion.V4, True),
                                 (pa.ipc.MetadataVersion.V4, False),
                                 (pa.ipc.MetadataVersion.V5, False)):
@@ -216,8 +213,6 @@ def main():
             write_ipc_file(path, source)
             check(path, source, "ipc-file")
 
-        # Null values may own nonempty payloads, including bytes that are not
-        # UTF-8. Decoders must skip those spans and preserve subsequent values.
         offsets = pa.py_buffer(struct.pack("<iii", 0, 8192, 8194))
         payload = pa.py_buffer(b"\xff" * 8192 + b"ok")
         null_span = pa.Array.from_buffers(pa.string(), 2, [pa.py_buffer(b"\x02"), offsets, payload])
@@ -238,7 +233,6 @@ def main():
         write_ipc_file(path_f, source)
         check(path_f, source, "ipc-file")
 
-        # 2. Parquet codecs (NONE, SNAPPY, GZIP, ZSTD) x V1/V2 x dictionary read + write
         for version in ("1.0", "2.0"):
             for compression, bend_codec in (("NONE", "none"), ("snappy", "snappy"), ("gzip", "gzip"), ("zstd", "zstd")):
                 for dictionary in (False, True):
@@ -248,7 +242,6 @@ def main():
                                    data_page_size=128, write_page_checksum=True)
                     check(path, table, "parquet", codec=bend_codec)
 
-        # 3. Logical + Nested types (date32, timestamp, decimal128, list, struct, map) in Arrow IPC Stream & File
         for suffix, source in (("values", ln_arrow), ("empty", ln_arrow.slice(0, 0))):
             spath = work / f"logical-nested-{suffix}.arrows"
             write_ipc(spath, source, pa.ipc.MetadataVersion.V5)
@@ -257,7 +250,6 @@ def main():
             write_ipc_file(fpath, source)
             check(fpath, source, "ipc-file", check_parquet=False)
 
-        # 4. Logical + Nested types in Parquet across ALL 4 codecs (NONE, SNAPPY, GZIP, ZSTD) & V1/V2
         for version in ("1.0", "2.0"):
             for compression, bend_codec in (("NONE", "none"), ("snappy", "snappy"), ("gzip", "gzip"), ("zstd", "zstd")):
                 path = work / f"pq-nested-{version}-{compression}.parquet"
@@ -265,14 +257,12 @@ def main():
                                data_page_version=version, row_group_size=2, store_schema=False)
                 check(path, ln_parquet, "parquet", codec=bend_codec, strict_schema=False)
 
-        # 5. Exercise writer batching across the 2,048-row boundary.
         large = pa.table({"i": pa.array(range(2051), type=pa.int32()),
                           "b": [None if i % 11 == 0 else i % 2 == 0 for i in range(2051)]})
         path = work / "multiple-batches.arrows"
         write_ipc(path, large, pa.ipc.MetadataVersion.V5)
         check(path, large, "ipc", codec="zstd")
 
-        # 6. Checked-in binary fixtures
         for name in ("pyarrow-v5.arrows", "pyarrow-dictionaries.arrows",
                      "pyarrow-metadata.arrows", "pyarrow-legacy-v4.arrows"):
             path = ROOT / "tests" / "fixtures" / name

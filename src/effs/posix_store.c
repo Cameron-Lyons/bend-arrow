@@ -1,12 +1,3 @@
-// POSIX Store Effects
-// ===================
-// Portable Linux & macOS durability and locking primitives for src/posix_store.bend:
-//   - fsync(file)
-//   - fsync_dir(dir_path)
-//   - rename(from, to)
-//   - unlink(path)
-//   - flock(file, op)   // op: 0 = LOCK_SH, 1 = LOCK_EX, 2 = LOCK_UN
-
 #ifndef BEND_ARROW_POSIX_STORE_EFFS
 #define BEND_ARROW_POSIX_STORE_EFFS
 
