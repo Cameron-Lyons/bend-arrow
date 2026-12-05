@@ -54,7 +54,7 @@ def write_opened(result: Outcome(File), bytes: Bytes) -> IO(Outcome(Unit)):
         pair : File & Outcome(Unit) <- File.write_bytes(file, bytes)
         closed(Unit, pair)
 
-# Finish encoding before creating the file. Exclusive creation protects existing outputs.
+# Finish encoding before creating the file. Exclusive creation fails instead of overwriting an existing file.
 def create(path: String, encoded: Outcome(Bytes)) -> IO(Outcome(Unit)):
   match encoded:
     case Fail{err}: IO.pure(Outcome(Unit), Fail{err})

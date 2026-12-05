@@ -200,8 +200,8 @@ def var_cell(text: Bool, valid: Bool, bs: F.Bytes) -> F.R(T.Cell):
         s : String <- UTF8.decode(bs)
         return T.Utf8{s}
 
-# Null slots may span arbitrary bytes. Advance over them without allocating a
-# copied value that will immediately be discarded.
+# Null slots may span arbitrary bytes. Skip them without allocating a copy
+# that the decoder would discard.
 def value_span(valid: Bool, bs: F.Bytes, n: U32) -> F.R(F.Span):
   match valid:
     case True{}: F.split(bs, n)

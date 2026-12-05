@@ -44,8 +44,8 @@ type Id is Data:
 type Scan is Data:
   Scan{revision: U32, payload: F.Bytes, accepted: Bool, recognized: Bool}
 
-# Length and FNV-1a cover the base revision, nonce and payload together. A
-# mixed or truncated frame is discarded before it can change the snapshot.
+# Length and FNV-1a cover the base revision, nonce and payload together. The
+# reader discards a mixed or truncated frame before it can change the snapshot.
 type Digest is Data:
   Digest{length: U32, hash: U32}
 
@@ -93,8 +93,8 @@ type Frame is Data:
   InFrame{reversed: F.Bytes}
   Escaped{reversed: F.Bytes}
 
-# A start marker abandons the previous partial record. Between frames any
-# remaining suffix of an interrupted append is discarded.
+# A start marker abandons the previous partial record. Between frames, the
+# reader discards any remaining suffix of an interrupted append.
 type Cursor is Data:
   Cursor{frame: Frame, snapshot: Scan}
 

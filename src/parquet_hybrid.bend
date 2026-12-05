@@ -12,7 +12,7 @@ def mask(n: U32) -> U32:
     case 32: 4294967295
     case k: ((1 << U32.to_nat(k)) - 1 : U32)
 
-# Fast path for 1-bit values (definition levels and PLAIN/RLE booleans).
+# Fast path for 1-bit values: definition levels and PLAIN/RLE booleans.
 @unsafe def unpack_one(n: U32, bs: W.Bytes, left: U32, word: U32, acc: W.Bytes) -> W.R(W.Bytes):
   match n:
     case 0: Done{acc}

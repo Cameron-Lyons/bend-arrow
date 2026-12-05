@@ -4,7 +4,8 @@ import ./random_access_list.bend as ListIndex
 def Bytes() -> Data:
   List<&2, U32>
 
-# Store the list tail at each 256-byte boundary, including EOF when aligned.
+# Store the list tail at each 256-byte boundary, including the empty tail at
+# the end when the length is a multiple of 256.
 # A seek needs one tree lookup and at most 255 list steps regardless of offset.
 type Index is Data:
   Index{length: U32, blocks: ListIndex.Index(Bytes)}

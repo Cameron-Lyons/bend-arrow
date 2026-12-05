@@ -192,8 +192,8 @@ def payload(p: L.Physical, xs: List<&2, T.Cell>) -> R(List<&2, Bytes>):
         data : Bytes <- fixed_data_go(xs, f, Done{Nil{}})
         return [data]
 
-# Pack validity bitmap and count nulls in a single tail-recursive pass.
-# When all cells are valid (nulls == 0), discard the bitmap without re-scanning.
+# Pack the validity bitmap and count nulls in one tail-recursive pass.
+# When the null count is zero, discard the bitmap without scanning the cells again.
 type Validity is Data:
   Validity{nulls: U32, bitmap: Bytes}
 
@@ -272,7 +272,7 @@ def body_step_counted(pair: Bytes & U32, desc_rev: Bytes, +off: U32, count: U32)
   next_desc = L.push_u64(len, L.push_u64(off, desc_rev))
   BodyAcc{push_pad_zeros(pad, next_body), next_desc, ((off + len : U32) + pad : U32), U32.inc(count)}
 
-# Build padded record body and buffer descriptors in a single pass over buffers.
+# Build the padded record body and the buffer descriptors in one pass over the buffers.
 def assemble_body(bufs: List<&2, Bytes>, st: BodyAcc) -> BodyParts:
   match bufs:
     case Nil{}:

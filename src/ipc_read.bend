@@ -78,7 +78,7 @@ def metadata_key(r: F.Region, pos: U32, length: U32, unsupported: String) -> F.R
         F.check(Bool.not(ascii_equal(key, bs, length)), "unsupported metadata key " ++ key)
 
 # T.Table has no metadata slots. Check every key/value reference and string
-# boundary without copying application payloads (which may contain any bytes).
+# boundary without copying application payloads, which may contain any bytes.
 @unsafe def metadata_entries(+r: F.Region, +pos: U32, n: U32, +unsupported: String) -> F.R(Unit):
   match n:
     case 0: Done{Unit{}}
@@ -269,8 +269,9 @@ def rows(fields: Fields, nodes: Pairs, bufs: Buffers, +n: U32, +reg: D.Registry)
     case 0: acc
     case k: empty_rows_n((k - 1 : U32), Nil{} <> acc)
 
-# A zero-column batch can advertise any row count in a few metadata bytes.
-# Bound that expansion while preserving empty rows from ordinary streams.
+# A zero-column batch can declare any row count in a few metadata bytes.
+# Limit that expansion to 1,048,576 rows, which still covers the empty rows
+# of ordinary streams.
 def batch_rows(fields: Fields, nodes: Pairs, bs: Buffers, +n: U32, reg: D.Registry) -> F.R(Rows):
   match fields:
     case Nil{}:

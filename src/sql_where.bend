@@ -189,8 +189,9 @@ def real_order(+ah: U32, +al: U32, +bh: U32, +bl: U32) -> Cmp:
   an = nan(ah, al)
   bn = nan(bh, bl)
   zeros = U32.is_zero(U32.or(U32.and(U32.or(ah, bh), 2147483647), U32.or(al, bl)))
-  # Flip the sign bit on positives, invert all bits on negatives. Unsigned
-  # word comparison then agrees with IEEE numeric order (zero handled above).
+  # Flip the sign bit of a positive value and invert every bit of a negative
+  # value. Unsigned word comparison then agrees with IEEE numeric order. The
+  # zeros flag above makes +0 and -0 compare equal.
   +am = Bool.pick(U32, U32.is_ge(ah, 2147483648), 4294967295, 2147483648)
   +bm = Bool.pick(U32, U32.is_ge(bh, 2147483648), 4294967295, 2147483648)
   ordered = unsigned_cmp(U32.xor(ah, am), U32.xor(al, U32.sub(0, U32.shrn(ah, 31n))), U32.xor(bh, bm), U32.xor(bl, U32.sub(0, U32.shrn(bh, 31n))))

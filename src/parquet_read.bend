@@ -145,7 +145,8 @@ def int32(+word: U32, tag: U32) -> W.R(T.Cell):
         return T.Signed{(0 - (word >> 31n) : U32), word}
     case _: Done{T.Signed{(0 - (word >> 31n) : U32), word}}
 
-# Direct per-physical-type tail loops avoid per-cell W.P closure allocation.
+# Each physical type has its own tail loop, so decoding a cell does not
+# allocate a W.P closure.
 def take_le32(bs: W.Bytes) -> W.R(W.Bytes & U32):
   match bs:
     case a <> b <> c <> d <> rest: Done{(rest, A.le32_word(a, b, c, d))}
@@ -372,7 +373,7 @@ type Page is Data:
   Page{header: List<&2, W.Field>, uncompressed: U32, bytes: W.Bytes}
 
 # PageHeader.crc uses the reflected IEEE CRC-32 polynomial 0xEDB88320.
-# Dispatch the 16-entry nibble table via 4 bit checks to keep U32 pattern trees tiny.
+# Select from the 16-entry nibble table with four bit checks so the U32 pattern trees stay small.
 def crc_pick(b1: Bool, b0: Bool, v0: U32, v1: U32, v2: U32, v3: U32) -> U32:
   match b1 b0:
     case False{} False{}: v0
