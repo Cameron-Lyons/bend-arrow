@@ -1,5 +1,5 @@
 import Base
-import ../src/duckdb.bend as DB
+import ../src/db.bend as DB
 import ../src/table.bend as T
 
 def expect_equal(ok: Bool) -> IO(Unit):
@@ -87,6 +87,9 @@ def row_edits(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
     invalid_command(a, "DELETE FROM edits WHERE")
     IO.try(Unit, DB.exec(a, "CREATE TEMP TABLE update(set INT, delete INT); INSERT INTO update VALUES (1, 2); UPDATE update SET set = delete, delete = set"))
     counted(a, "SELECT count(*) FROM update WHERE set = 2 AND delete = 1", 1)
+    invalid_command(a, "CREATE TABLE dup_ctas AS SELECT 1 AS x, 2 AS x")
+    invalid_command(a, "CREATE TEMP TABLE dup_ctas_ci AS SELECT 1 AS x, 2 AS X")
+    invalid_command(a, "CREATE TABLE dup_ctas_src AS SELECT a, a FROM edits")
     IO.try(Unit, DB.exec(a, "DELETE FROM update WHERE set = 2; DROP TABLE edits"))
 
 def check_catalog(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
@@ -119,6 +122,26 @@ def check_catalog(+a: DB.Connection, +b: DB.Connection) -> IO(Unit):
     check_count(nullable, 2)
     IO.try(Unit, DB.exec(a, "CREATE TEMP TABLE if(drop INT); INSERT INTO if SELECT 1; DROP TABLE if"))
 
+def expect_rev(ok: Bool) -> IO(Unit):
+  match ok:
+    case True{}: IO.pure(Unit, Unit{})
+    case False{}: IO.die(Unit, 1, "DB.query did not persist refreshed snapshot revision")
+
+def check_slot_rev(slot: Chan(DB.Session), min_rev: U32, got: Maybe<&1, DB.Session>) -> IO(Unit):
+  match got:
+    case None{}: IO.die(Unit, 1, "unexpected closed slot")
+    case Some{+s}:
+      DB.Session{_, rev, _, _} = s
+      do IO<Unit>:
+        _ : Result<&1, &1, DB.Session, Unit> <- Chan.send(DB.Session, slot, s)
+        expect_rev(U32.is_ge(rev, min_rev))
+
+def expect_slot_refreshed(db: DB.Connection, min_rev: U32) -> IO(Unit):
+  DB.Connection{+slot} = db
+  do IO<Unit>:
+    v : Maybe<&1, DB.Session> <- Chan.recv(DB.Session, slot)
+    check_slot_rev(slot, min_rev, v)
+
 def check_file(+path: String) -> IO(Unit):
   do IO<Unit>:
     +a : DB.Connection <- IO.try(DB.Connection, DB.open(path))
@@ -128,6 +151,7 @@ def check_file(+path: String) -> IO(Unit):
     count(b, 0)
     IO.try(Unit, DB.exec(a, "COMMIT"))
     count(b, 1)
+    expect_slot_refreshed(b, 2)
     hidden : Result<&1, &1, (U32 & String), T.Table> <- DB.query(b, "SELECT * FROM scoped")
     expect_failure(hidden, "temporary table visible in another session")
     transactions(a, b)
@@ -144,6 +168,77 @@ def check_file(+path: String) -> IO(Unit):
     count(reopened, 3)
     IO.try(Unit, DB.close(reopened))
 
+def expect_eacces(r: Result<&1, &1, U32 & String, Unit>) -> IO(Unit):
+  match r:
+    case Fail{(13, _)}: IO.pure(Unit, Unit{})
+    case _: IO.die(Unit, 1, "expected EACCES (13) writing to read-only database")
+
+def expect_chmod_ok(r: Result<&1, &1, U32 & String, U32 & (String & String)>) -> IO(Unit):
+  match r:
+    case Done{Tuple{0, _}}: IO.pure(Unit, Unit{})
+    case _: IO.die(Unit, 1, "chmod failed in read-only database test")
+
+def check_readonly(+ro_path: String) -> IO(Unit):
+  do IO<Unit>:
+    +w : DB.Connection <- IO.try(DB.Connection, DB.open(ro_path))
+    IO.try(Unit, DB.exec(w, "CREATE TABLE ro_items(v INT); INSERT INTO ro_items VALUES (7), (8)"))
+    IO.try(Unit, DB.close(w))
+    c1 : Result<&1, &1, U32 & String, U32 & (String & String)> <- Process.run("chmod", ["0444", ro_path], "", 4096, 5000)
+    expect_chmod_ok(c1)
+    +r : DB.Connection <- IO.try(DB.Connection, DB.open(ro_path))
+    counted(r, "SELECT sum(v) FROM ro_items", 15)
+    IO.try(Unit, DB.exec(r, "CREATE TEMP TABLE ro_tmp AS SELECT * FROM ro_items"))
+    counted(r, "SELECT count(*) FROM ro_tmp", 2)
+    denied : Result<&1, &1, U32 & String, Unit> <- DB.exec(r, "INSERT INTO ro_items VALUES (9)")
+    expect_eacces(denied)
+    IO.try(Unit, DB.close(r))
+    c2 : Result<&1, &1, U32 & String, U32 & (String & String)> <- Process.run("chmod", ["0644", ro_path], "", 4096, 5000)
+    expect_chmod_ok(c2)
+
+def sum_value(t: T.Table) -> U32:
+  match t:
+    case T.Table{_, (T.Signed{0, n} <> Nil{}) <> Nil{}}: n
+    case _: 0
+
+def fork_reader(db: DB.Connection) -> IO(U32):
+  do IO<U32>:
+    t : T.Table <- IO.try(T.Table, DB.query(db, "SELECT sum(v) FROM items"))
+    return sum_value(t)
+
+def fork_write_status(r: Result<&1, &1, U32 & String, Unit>) -> IO(U32):
+  match r:
+    case Done{_}: IO.pure(U32, 1)
+    case Fail{(11, _)}: IO.pure(U32, 0)
+    case Fail{(_, msg)}: IO.die(U32, 1, "unexpected concurrent write failure: " ++ msg)
+
+def fork_writer(+path: String, sql: String) -> IO(U32):
+  do IO<U32>:
+    +c : DB.Connection <- IO.try(DB.Connection, DB.open(path))
+    r : Result<&1, &1, U32 & String, Unit> <- DB.exec(c, sql)
+    IO.try(Unit, DB.close(c))
+    fork_write_status(r)
+
+def check_concurrent(+conc_path: String) -> IO(Unit):
+  do IO<Unit>:
+    +setup : DB.Connection <- IO.try(DB.Connection, DB.open(conc_path))
+    IO.try(Unit, DB.exec(setup, "CREATE TABLE items(v INT); INSERT INTO items VALUES (10), (20)"))
+    # Concurrent queries sharing a single DB.Connection over IO.fork.
+    r1 : Chan(U32) <- IO.fork(U32, fork_reader(setup))
+    r2 : Chan(U32) <- IO.fork(U32, fork_reader(setup))
+    s1 : U32 <- IO.join(U32, r1)
+    s2 : U32 <- IO.join(U32, r2)
+    expect_equal(U32.is_eq(s1, 30) && U32.is_eq(s2, 30))
+    IO.try(Unit, DB.close(setup))
+    # Concurrent connections writing via IO.fork: at least one succeeds; conflicts fail cleanly with 11.
+    w1 : Chan(U32) <- IO.fork(U32, fork_writer(conc_path, "INSERT INTO items VALUES (3)"))
+    w2 : Chan(U32) <- IO.fork(U32, fork_writer(conc_path, "INSERT INTO items VALUES (4)"))
+    +ok1 : U32 <- IO.join(U32, w1)
+    +ok2 : U32 <- IO.join(U32, w2)
+    expect_equal(U32.is_ge((ok1 + ok2 : U32), 1))
+    +verify : DB.Connection <- IO.try(DB.Connection, DB.open(conc_path))
+    counted(verify, "SELECT count(*) FROM items", (2 + ok1 + ok2 : U32))
+    IO.try(Unit, DB.close(verify))
+
 def check_memory() -> IO(Unit):
   do IO<Unit>:
     +a : DB.Connection <- IO.try(DB.Connection, DB.memory())
@@ -153,12 +248,22 @@ def check_memory() -> IO(Unit):
     expect_failure(hidden, "in-memory table visible in another database")
     IO.try(Unit, DB.close(a))
     IO.try(Unit, DB.close(b))
+    +m1 : DB.Connection <- IO.try(DB.Connection, DB.open(":memory:"))
+    +m2 : DB.Connection <- IO.try(DB.Connection, DB.open(":memory:"))
+    IO.try(Unit, DB.exec(m1, "CREATE TABLE mem_only(n INT); INSERT INTO mem_only VALUES (5), (6)"))
+    counted(m1, "SELECT sum(n) FROM mem_only", 11)
+    hidden2 : Result<&1, &1, (U32 & String), T.Table> <- DB.query(m2, "SELECT * FROM mem_only")
+    expect_failure(hidden2, ":memory: table visible in another :memory: connection")
+    IO.try(Unit, DB.close(m1))
+    IO.try(Unit, DB.close(m2))
 
 def run(args: List<String>) -> IO(Unit):
   match args:
-    case _ <> path <> Nil{}:
+    case _ <> +path <> Nil{}:
       do IO<Unit>:
         check_file(path)
+        check_readonly(path ++ ".ro")
+        check_concurrent(path ++ ".conc")
         check_memory()
         IO.print("Database sessions and persistence passed")
     case _: IO.die(Unit, 2, "Usage: database NEW_DATABASE_PATH")

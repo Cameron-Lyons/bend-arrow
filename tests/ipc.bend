@@ -77,7 +77,7 @@ def index_record(row: List<&2, T.Cell>) -> F.R(F.Bytes):
   cols : List<&2, T.Column> = [T.Column{"label", "TINYINT"}, T.Column{"score", "USMALLINT"}]
   do F.R<F.Bytes>:
     batch : Writer.Batch <- Writer.columns(cols, [row])
-    return Writer.record(batch, 1)
+    Writer.record(batch, 1)
 
 def null_dictionary_row(table: T.Table) -> Bool:
   match table:
@@ -192,6 +192,34 @@ def check_buffer_bounds(+metadata: F.Bytes, +scalars: F.Bytes) -> F.R(Unit):
     text : F.Bytes <- overwrite(scalars, 1200, [6])
     rejected_with(Reader.decode(text), "invalid variable-width offset")
 
+def overflow_error(-A: Type, r: F.R(A)) -> F.R(Unit):
+  match r:
+    case Fail{(75, _)}: Done{Unit{}}
+    case _: F.fail(Unit, "expected 2 GiB overflow error (75)")
+
+def valid_nonnull_dict_row(t: T.Table) -> Bool:
+  match t:
+    case T.Table{_, (T.Utf8{"red"} <> T.Signed{0, 40} <> Nil{}) <> Nil{}}: True{}
+    case _: False{}
+
+def check_empty_buffers_and_dict_nulls(+dictionaries: F.Bytes) -> F.R(Unit):
+  do F.R<Unit>:
+    # Compliant {offset: 0, length: 0} buffers after non-empty buffers (msg 3 buf 2 & msg 8 buf 2).
+    z1 : F.Bytes <- overwrite(dictionaries, 752, [0])
+    z2 : F.Bytes <- overwrite(z1, 1752, [0])
+    check_dictionaries(z2)
+    # Mark 'score' field (offset 62) non-nullable: referenced dictionary NULL must be rejected.
+    +req_score : F.Bytes <- overwrite(dictionaries, 62, [0])
+    rejected_with(Reader.decode(req_score), "null in a required field")
+    # Same non-nullable 'score' with a dictionary containing an UNREFERENCED null must succeed.
+    +prefix : F.Span <- F.split(req_score, 632)
+    valid_batch : F.Bytes <- index_record([T.Signed{0, 0}, T.Unsigned{0, 0}])
+    ok_table : T.Table <- Reader.decode(List.append(&2, U32, F.head(prefix), valid_batch))
+    F.check(valid_nonnull_dict_row(ok_table), "non-nullable dictionary field rejected unreferenced dictionary null")
+    # Writer < 2 GiB overflow guards for variable-width offsets and padded batch body offsets.
+    overflow_error(Writer.VarAcc, Writer.var_step_counted((Nil{}, 1), Nil{}, 2147483647))
+    overflow_error(Writer.BodyAcc, Writer.body_step_counted((Nil{}, 1), Nil{}, 2147483640, 0))
+
 def check_corrupt(+external: F.Bytes) -> F.R(Unit):
   do F.R<Unit>:
     rejected(Reader.decode([255, 255, 255, 255, 8, 0, 0, 0, 254, 255, 255, 255, 0, 0, 0, 0]))
@@ -215,4 +243,5 @@ def main() -> IO(Unit):
     IO.try(Unit, IO.pure(F.R(Unit), check_metadata(legacy)))
     IO.try(Unit, IO.pure(F.R(Unit), check_metadata_errors(metadata)))
     IO.try(Unit, IO.pure(F.R(Unit), check_buffer_bounds(metadata, bytes)))
+    IO.try(Unit, IO.pure(F.R(Unit), check_empty_buffers_and_dict_nulls(dictionaries)))
     IO.print("Arrow IPC interoperability passed")

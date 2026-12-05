@@ -30,15 +30,17 @@ def range_name(tokens: L.Tokens) -> L.Checked(String):
     case L.Keyword{"AS"} <> L.Name{_} <> L.Symbol{40} <> L.Name{name} <> L.Symbol{41} <> Nil{}: Done{name}
     case _: L.error(String, "expected range(n) or range(n) AS t(column)")
 
-@unsafe def range_rows(left: U32, +value: U32, acc: T.Rows) -> T.Rows:
+def range_rows(left: Nat, +value: U32, acc: T.Rows) -> T.Rows:
   match left:
-    case 0: List.reverse(&2, List<&2, T.Cell>, acc)
-    case k: range_rows((k - 1 : U32), U32.inc(value), (T.Signed{0, value} <> Nil{}) <> acc)
+    case 0n: List.reverse(&2, List<&2, T.Cell>, acc)
+    case 1n+k: range_rows(k, U32.inc(value), (T.Signed{0, value} <> Nil{}) <> acc)
 
 def range_table(n: P.Literal, name: String) -> L.Checked(T.Table):
   match n:
-    case P.Lit{T.Signed{0, count}, _, _}:
-      Done{T.Table{T.Column{name, "BIGINT"} <> Nil{}, range_rows(count, 0, Nil{})}}
+    case P.Lit{T.Signed{0, +count}, _, _}:
+      do L.Checked<T.Table>:
+        _ : Unit <- P.expect(Unit, U32.is_le(count, 1048576), Unit{}, "range exceeds maximum row limit (1048576)")
+        return T.Table{T.Column{name, "BIGINT"} <> Nil{}, range_rows(U32.to_nat(count), 0, Nil{})}
     case _: L.error(T.Table, "range expects a nonnegative 32-bit bound")
 
 def file_table(func: String, +path: String, tables: List<&2, Entry>) -> L.Checked(T.Table):
@@ -69,9 +71,15 @@ def filtered(found: Bool, tokens: L.Tokens, table: T.Table) -> L.Checked(T.Table
     case True{}: W.apply(table, tokens)
     case False{}: Done{table}
 
+def is_star(tokens: L.Tokens) -> Bool:
+  match tokens:
+    case L.Symbol{42} <> Nil{}: True{}
+    case _: False{}
+
 def select_table(s: P.Split, where_found: Bool, where_tokens: L.Tokens, grouped: Bool, group_tokens: L.Tokens, tables: List<&2, Entry>) -> L.Checked(T.Table):
-  P.BeforeAfter{items, has_from, table_tokens} = s
+  P.BeforeAfter{+items, +has_from, table_tokens} = s
   do L.Checked<T.Table>:
+    _ : Unit <- P.expect(Unit, has_from || Bool.not(is_star(items)), Unit{}, "SELECT * requires a FROM clause")
     table : T.Table <- source_or_scalar(has_from, table_tokens, tables)
     rows : T.Table <- filtered(where_found, where_tokens, table)
     G.project(grouped, group_tokens, items, rows)

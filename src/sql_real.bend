@@ -5,15 +5,19 @@ import ./table.bend as T
 def Digits() -> Data:
   List<&2, U32>
 
-@unsafe def digits_step(ok: Bool, code: U32, tail: String, acc: Digits) -> L.Checked(Digits):
+def digits_step(ok: Bool, code: U32, acc: Digits) -> L.Checked(Digits):
   match ok:
-    case True{}: digits(tail, U32.sub(code, 48) <> acc)
+    case True{}: Done{U32.sub(code, 48) <> acc}
     case False{}: L.error(Digits, "invalid decimal digits")
 
-@unsafe def digits(s: String, acc: Digits) -> L.Checked(Digits):
-  match s:
-    case SNil{}: Done{List.reverse(&2, U32, acc)}
-    case SCon{Chr{+code}, tail}: digits_step(Char.is_digit(Chr{code}), code, tail, acc)
+def digits_go(s: String, state: L.Checked(Digits)) -> L.Checked(Digits):
+  match s state:
+    case _ Fail{err}: Fail{err}
+    case SNil{} Done{acc}: Done{List.reverse(&2, U32, acc)}
+    case SCon{Chr{+code}, tail} Done{acc}: digits_go(tail, digits_step(Char.is_digit(Chr{code}), code, acc))
+
+def digits(s: String, acc: Digits) -> L.Checked(Digits):
+  digits_go(s, Done{acc})
 
 def trim(xs: Digits) -> Digits:
   match xs:
@@ -23,6 +27,14 @@ def trim(xs: Digits) -> Digits:
 type Division is Data:
   Division{digits: Digits, bit: U32}
 
+def div_digits(d: Division) -> Digits:
+  Division{ds, _} = d
+  ds
+
+def div_bit(d: Division) -> U32:
+  Division{_, b} = d
+  b
+
 # Long division by two on the whole-number digits, most significant first.
 def half(xs: Digits, carry: U32, acc: Digits) -> Division:
   match xs:
@@ -31,19 +43,13 @@ def half(xs: Digits, carry: U32, acc: Digits) -> Division:
       +value = U32.add(U32.mul(carry, 10), d)
       half(rest, U32.and(value, 1), U32.shr(value) <> acc)
 
-@unsafe def integer_bits_step(k: U32, part: Division, acc: Digits) -> L.Checked(Digits):
-  Division{rest, bit} = part
-  integer_bits(k, rest, bit <> acc)
-
-@unsafe def integer_bits_more(fuel: U32, ds: Digits, acc: Digits) -> L.Checked(Digits):
-  match fuel:
-    case 0: L.error(Digits, "DOUBLE literal is out of range")
-    case k: integer_bits_step((k - 1 : U32), half(ds, 0, Nil{}), acc)
-
-@unsafe def integer_bits(fuel: U32, xs: Digits, acc: Digits) -> L.Checked(Digits):
-  match xs:
-    case Nil{}: Done{acc}
-    case ds: integer_bits_more(fuel, ds, acc)
+def integer_bits(fuel: Nat, xs: Digits, acc: Digits) -> L.Checked(Digits):
+  match fuel xs:
+    case _ Nil{}: Done{acc}
+    case 0n _: L.error(Digits, "DOUBLE literal is out of range")
+    case 1n+k ds:
+      +part = half(ds, 0, Nil{})
+      integer_bits(k, div_digits(part), div_bit(part) <> acc)
 
 # Double fractional decimal digits, least significant first. The carry is
 # the next binary digit. Keeping the remainder lets us round ties to even.
@@ -59,6 +65,14 @@ type BitSource is Data:
 
 type NextBit is Data:
   NextBit{bit: U32, source: BitSource}
+
+def nb_bit(step: NextBit) -> U32:
+  NextBit{b, _} = step
+  b
+
+def nb_source(step: NextBit) -> BitSource:
+  NextBit{_, s} = step
+  s
 
 def fraction_bit(part: Division) -> NextBit:
   Division{digits, bit} = part
@@ -86,25 +100,19 @@ def pack(+hi: U32, +lo: U32, sign: U32, guard: NextBit) -> L.Checked(T.Cell):
   finite = U32.is_lt(high, 2146435072)
   finite_double(finite, U32.or(high, sign), low)
 
-@unsafe def mantissa_step(k: U32, step: NextBit, hi: U32, lo: U32, exp: U32, sign: U32) -> L.Checked(T.Cell):
-  NextBit{bit, source} = step
-  mantissa(k, source, hi, U32.or(lo, bit), exp, sign)
-
-@unsafe def mantissa(n: U32, source: BitSource, hi: U32, +lo: U32, exp: U32, sign: U32) -> L.Checked(T.Cell):
+def mantissa(n: Nat, source: BitSource, hi: U32, +lo: U32, exp: U32, sign: U32) -> L.Checked(T.Cell):
   match n:
-    case 0: pack(U32.or(hi, U32.shln(exp, 20n)), lo, sign, next_bit(source))
-    case k:
-      mantissa_step((k - 1 : U32), next_bit(source), U32.or(U32.shl(hi), U32.shrn(lo, 31n)), U32.shl(lo), exp, sign)
+    case 0n: pack(U32.or(hi, U32.shln(exp, 20n)), lo, sign, next_bit(source))
+    case 1n+k:
+      +step = next_bit(source)
+      mantissa(k, nb_source(step), U32.or(U32.shl(hi), U32.shrn(lo, 31n)), U32.or(U32.shl(lo), nb_bit(step)), exp, sign)
 
-@unsafe def leading_step(k: U32, step: NextBit, +exp: U32, sign: U32) -> L.Checked(T.Cell):
-  match step:
-    case NextBit{0, source}: leading(k, source, U32.sub(exp, 1), sign)
-    case NextBit{_, source}: mantissa(52, source, 0, 0, exp, sign)
-
-@unsafe def leading(fuel: U32, source: BitSource, exp: U32, sign: U32) -> L.Checked(T.Cell):
-  match fuel:
-    case 0: mantissa(52, source, 0, 0, 0, sign)
-    case k: leading_step((k - 1 : U32), next_bit(source), exp, sign)
+def leading_go(fuel: Nat, step: NextBit, +exp: U32, sign: U32) -> L.Checked(T.Cell):
+  match fuel step:
+    case 0n NextBit{0, source}: mantissa(52n, source, 0, 0, 0, sign)
+    case 0n NextBit{_, source}: mantissa(52n, source, 0, 0, exp, sign)
+    case 1n+k NextBit{0, source}: leading_go(k, next_bit(source), U32.sub(exp, 1), sign)
+    case _ NextBit{_, source}: mantissa(52n, source, 0, 0, exp, sign)
 
 def count_digits(xs: Digits, acc: U32) -> U32:
   match xs:
@@ -114,20 +122,20 @@ def count_digits(xs: Digits, acc: U32) -> U32:
 def start_zero(fraction: Digits, sign: U32) -> L.Checked(T.Cell):
   match fraction:
     case Nil{}: Done{T.Double{sign, 0}}
-    case f: leading(1022, Source{Nil{}, f}, 1022, sign)
+    case f: leading_go(1021n, next_bit(Source{Nil{}, f}), 1022, sign)
 
 def start(whole: Digits, fraction: Digits, sign: U32) -> L.Checked(T.Cell):
   match whole:
     case Nil{}: start_zero(fraction, sign)
     case Con{_, +t}:
       exp = U32.add(1023, count_digits(t, 0))
-      mantissa(52, Source{t, fraction}, 0, 0, exp, sign)
+      mantissa(52n, Source{t, fraction}, 0, 0, exp, sign)
 
 def double(whole: String, fraction: String, negative: Bool) -> L.Checked(T.Cell):
   do L.Checked<T.Cell>:
     w : Digits <- digits(whole, Nil{})
     f : Digits <- digits(fraction, Nil{})
-    bits : Digits <- integer_bits(1024, trim(w), Nil{})
+    bits : Digits <- integer_bits(1024n, trim(w), Nil{})
     start(bits, trim(List.reverse(&2, U32, f)), Bool.pick(U32, negative, 2147483648, 0))
 
 def finite_float(finite: Bool, f: F32) -> L.Checked(T.Cell):

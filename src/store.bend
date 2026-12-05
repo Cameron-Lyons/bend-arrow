@@ -185,30 +185,49 @@ def latest(cursor: Cursor) -> F.Outcome(Scan):
 
 # Scan incrementally. Only the current record and the latest accepted snapshot
 # need to be kept, regardless of the total length of the append log.
-@unsafe def read_next(file: File, cursor: Cursor, wanted: Id) -> IO(F.Outcome(Scan)):
-  do IO<F.Outcome(Scan)>:
-    part : File & F.Outcome(F.Bytes) <- File.read_bytes(file, 32768)
-    read_part(part, cursor, wanted)
-
-@unsafe def read_part(part: File & F.Outcome(F.Bytes), cursor: Cursor, wanted: Id) -> IO(F.Outcome(Scan)):
-  (file, bytes) = part
-  read_chunk(bytes, file, cursor, wanted)
-
-@unsafe def read_chunk(bytes: F.Outcome(F.Bytes), file: File, cursor: Cursor, +wanted: Id) -> IO(F.Outcome(Scan)):
+def scan_chunk(bytes: F.Outcome(F.Bytes), cursor: Cursor, wanted: Id) -> F.Outcome(Maybe<&2, Cursor>):
   match bytes:
-    case Fail{err}: F.closed(Scan, (file, Fail{err}))
-    case Done{Nil{}}: F.closed(Scan, (file, latest(cursor)))
-    case Done{xs}: after_chunk(scan(xs, cursor, wanted), file, wanted)
+    case Fail{err}: Fail{err}
+    case Done{Nil{}}: Done{None{}}
+    case Done{xs}:
+      do Result<&1, &1, U32 & String, Maybe<&2, Cursor>>:
+        next : Cursor <- scan(xs, cursor, wanted)
+        return Some{next}
 
-@unsafe def after_chunk(r: F.Outcome(Cursor), file: File, wanted: Id) -> IO(F.Outcome(Scan)):
-  match r:
+def after_chunk(step: F.Outcome(Maybe<&2, Cursor>), file: File, cursor: Cursor, more: File -> Cursor -> IO(F.Outcome(Scan))) -> IO(F.Outcome(Scan)):
+  match step:
     case Fail{err}: F.closed(Scan, (file, Fail{err}))
-    case Done{cursor}: read_next(file, cursor, wanted)
+    case Done{None{}}: F.closed(Scan, (file, latest(cursor)))
+    case Done{Some{next}}: more(file, next)
+
+def read_part(part: File & F.Outcome(F.Bytes), +cursor: Cursor, +wanted: Id, more: File -> Cursor -> IO(F.Outcome(Scan))) -> IO(F.Outcome(Scan)):
+  (file, bytes) = part
+  after_chunk(scan_chunk(bytes, cursor, wanted), file, cursor, more)
+
+def read_next(fuel: Nat, file: File, cursor: Cursor, +wanted: Id) -> IO(F.Outcome(Scan)):
+  match fuel:
+    case 0n: F.closed(Scan, (file, Fail{(75, "database file exceeds scan limit")}))
+    case 1n+rest:
+      do IO<F.Outcome(Scan)>:
+        part : File & F.Outcome(F.Bytes) <- File.read_bytes(file, 32768)
+        read_part(part, cursor, wanted, f => c => read_next(rest, f, c, wanted))
+
+def scan_sized(file: File, size: F.Outcome(U32), wanted: Id) -> IO(F.Outcome(Scan)):
+  match size:
+    case Fail{err}: F.closed(Scan, (file, Fail{err}))
+    case Done{n}: read_next(64n+U32.to_nat(n), file, Cursor{Start{}, Scan{0, Nil{}, False{}, False{}}}, wanted)
+
+def scan_with_size(pair: File & F.Outcome(U32), wanted: Id) -> IO(F.Outcome(Scan)):
+  (file, size) = pair
+  scan_sized(file, size, wanted)
 
 def scan_opened(opened: F.Outcome(File), wanted: Id) -> IO(F.Outcome(Scan)):
   match opened:
     case Fail{err}: IO.pure(F.Outcome(Scan), Fail{err})
-    case Done{file}: read_next(file, Cursor{Start{}, Scan{0, Nil{}, False{}, False{}}}, wanted)
+    case Done{file}:
+      do IO<F.Outcome(Scan)>:
+        pair : File & F.Outcome(U32) <- File.size(file)
+        scan_with_size(pair, wanted)
 
 def scan_file(path: String, id: Id) -> IO(F.Outcome(Scan)):
   do IO<F.Outcome(Scan)>:

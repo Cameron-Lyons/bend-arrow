@@ -49,13 +49,23 @@ def positive(tokens: L.Tokens) -> Bool:
     case L.Number{_} <> Nil{}: True{}
     case _: False{}
 
+def operand_split(s: P.Split, ref: E.ColumnRef, op: Comparison, +tokens: L.Tokens) -> L.Checked(Predicate):
+  P.BeforeAfter{_, has_cast, _} = s
+  match has_cast:
+    case True{}:
+      do L.Checked<Predicate>:
+        lit : P.Literal <- P.typed_literal(tokens)
+        comparison(ref, op, lit)
+    case False{}:
+      E.Ref{index, name, +kind} = ref
+      +wide = P.unsigned_kind(kind) && positive(tokens)
+      convert = String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE") || wide
+      do L.Checked<Predicate>:
+        lit : P.Literal <- typed_operand(Bool.pick(String, wide, "UBIGINT", kind), tokens, convert)
+        comparison(E.Ref{index, name, kind}, op, lit)
+
 def operand(ref: E.ColumnRef, op: Comparison, +tokens: L.Tokens) -> L.Checked(Predicate):
-  E.Ref{index, name, +kind} = ref
-  +wide = P.unsigned_kind(kind) && positive(tokens)
-  convert = String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE") || wide
-  do L.Checked<Predicate>:
-    lit : P.Literal <- typed_operand(Bool.pick(String, wide, "UBIGINT", kind), tokens, convert)
-    comparison(E.Ref{index, name, kind}, op, lit)
+  operand_split(P.split(tokens, L.Symbol{58}), ref, op, tokens)
 
 def operator(tokens: L.Tokens, ref: E.ColumnRef) -> L.Checked(Predicate):
   match tokens:

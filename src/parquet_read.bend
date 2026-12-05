@@ -172,56 +172,71 @@ def take_f64(bs: W.Bytes) -> W.R(W.Bytes & T.Cell):
     case a <> b <> c <> d <> rest: take_f64_hi(A.le32_word(a, b, c, d), rest)
     case _: W.fail(W.Bytes & T.Cell, "truncated little-endian word")
 
-@unsafe def cells_i32(n: U32, +tag: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
-  match n:
-    case 0: Done{(bs, acc)}
-    case k:
-      do W.R<W.Bytes & List<&2, T.Cell>>:
-        +step : W.Step<U32> <- W.step(U32, take_le32(bs))
-        x : T.Cell <- int32(W.parsed(U32, step), tag)
-        cells_i32((k - 1 : U32), tag, W.rest(U32, step), x <> acc)
+def cells_i32_step(tag: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  do W.R<W.Bytes & List<&2, T.Cell>>:
+    +step : W.Step<U32> <- W.step(U32, take_le32(bs))
+    x : T.Cell <- int32(W.parsed(U32, step), tag)
+    return (W.rest(U32, step), x <> acc)
 
-@unsafe def cells_i64(n: U32, +unsigned: Bool, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
-  match n:
-    case 0: Done{(bs, acc)}
-    case k:
-      do W.R<W.Bytes & List<&2, T.Cell>>:
-        +step : W.Step<T.Cell> <- W.step(T.Cell, take_i64(unsigned, bs))
-        cells_i64((k - 1 : U32), unsigned, W.rest(T.Cell, step), W.parsed(T.Cell, step) <> acc)
+def cells_i32(n: Nat, +tag: U32, state: W.R(W.Bytes & List<&2, T.Cell>)) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{pair}: Done{pair}
+    case 1n+k Done{Tuple{bs, acc}}: cells_i32(k, tag, cells_i32_step(tag, bs, acc))
 
-@unsafe def cells_f32(n: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
-  match n:
-    case 0: Done{(bs, acc)}
-    case k:
-      do W.R<W.Bytes & List<&2, T.Cell>>:
-        +step : W.Step<U32> <- W.step(U32, take_le32(bs))
-        cells_f32((k - 1 : U32), W.rest(U32, step), T.Float{A.float_bits(W.parsed(U32, step))} <> acc)
+def cells_i64_step(unsigned: Bool, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  do W.R<W.Bytes & List<&2, T.Cell>>:
+    +step : W.Step<T.Cell> <- W.step(T.Cell, take_i64(unsigned, bs))
+    return (W.rest(T.Cell, step), W.parsed(T.Cell, step) <> acc)
 
-@unsafe def cells_f64(n: U32, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
-  match n:
-    case 0: Done{(bs, acc)}
-    case k:
-      do W.R<W.Bytes & List<&2, T.Cell>>:
-        +step : W.Step<T.Cell> <- W.step(T.Cell, take_f64(bs))
-        cells_f64((k - 1 : U32), W.rest(T.Cell, step), W.parsed(T.Cell, step) <> acc)
+def cells_i64(n: Nat, +unsigned: Bool, state: W.R(W.Bytes & List<&2, T.Cell>)) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{pair}: Done{pair}
+    case 1n+k Done{Tuple{bs, acc}}: cells_i64(k, unsigned, cells_i64_step(unsigned, bs, acc))
 
-@unsafe def cells_bin(n: U32, +utf8: Bool, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
-  match n:
-    case 0: Done{(bs, acc)}
-    case k:
-      do W.R<W.Bytes & List<&2, T.Cell>>:
-        +len : W.Step<U32> <- W.step(U32, take_le32(bs))
-        +part : W.Step<W.Bytes> <- W.step(W.Bytes, W.take.go(W.parsed(U32, len), W.rest(U32, len), Nil{}))
-        x : T.Cell <- binary_value(utf8, W.parsed(W.Bytes, part))
-        cells_bin((k - 1 : U32), utf8, W.rest(W.Bytes, part), x <> acc)
+def cells_f32_step(bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  do W.R<W.Bytes & List<&2, T.Cell>>:
+    +step : W.Step<U32> <- W.step(U32, take_le32(bs))
+    return (W.rest(U32, step), T.Float{A.float_bits(W.parsed(U32, step))} <> acc)
+
+def cells_f32(n: Nat, state: W.R(W.Bytes & List<&2, T.Cell>)) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{pair}: Done{pair}
+    case 1n+k Done{Tuple{bs, acc}}: cells_f32(k, cells_f32_step(bs, acc))
+
+def cells_f64_step(bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  do W.R<W.Bytes & List<&2, T.Cell>>:
+    +step : W.Step<T.Cell> <- W.step(T.Cell, take_f64(bs))
+    return (W.rest(T.Cell, step), W.parsed(T.Cell, step) <> acc)
+
+def cells_f64(n: Nat, state: W.R(W.Bytes & List<&2, T.Cell>)) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{pair}: Done{pair}
+    case 1n+k Done{Tuple{bs, acc}}: cells_f64(k, cells_f64_step(bs, acc))
+
+def cells_bin_step(utf8: Bool, bs: W.Bytes, acc: List<&2, T.Cell>) -> W.R(W.Bytes & List<&2, T.Cell>):
+  do W.R<W.Bytes & List<&2, T.Cell>>:
+    +len : W.Step<U32> <- W.step(U32, take_le32(bs))
+    +part : W.Step<W.Bytes> <- W.step(W.Bytes, W.take.go(W.parsed(U32, len), W.rest(U32, len), Nil{}))
+    x : T.Cell <- binary_value(utf8, W.parsed(W.Bytes, part))
+    return (W.rest(W.Bytes, part), x <> acc)
+
+def cells_bin(n: Nat, +utf8: Bool, state: W.R(W.Bytes & List<&2, T.Cell>)) -> W.R(W.Bytes & List<&2, T.Cell>):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{pair}: Done{pair}
+    case 1n+k Done{Tuple{bs, acc}}: cells_bin(k, utf8, cells_bin_step(utf8, bs, acc))
 
 def cells_direct(n: U32, p: U32, tag: U32, bs: W.Bytes) -> W.R(W.Bytes & List<&2, T.Cell>):
   match p:
-    case 1: cells_i32(n, tag, bs, Nil{})
-    case 2: cells_i64(n, U32.is_eq(tag, 14), bs, Nil{})
-    case 4: cells_f32(n, bs, Nil{})
-    case 5: cells_f64(n, bs, Nil{})
-    case 6: cells_bin(n, U32.is_zero(tag), bs, Nil{})
+    case 1: cells_i32(U32.to_nat(n), tag, Done{(bs, Nil{})})
+    case 2: cells_i64(U32.to_nat(n), U32.is_eq(tag, 14), Done{(bs, Nil{})})
+    case 4: cells_f32(U32.to_nat(n), Done{(bs, Nil{})})
+    case 5: cells_f64(U32.to_nat(n), Done{(bs, Nil{})})
+    case 6: cells_bin(U32.to_nat(n), U32.is_zero(tag), Done{(bs, Nil{})})
     case _: W.fail(W.Bytes & List<&2, T.Cell>, "unsupported PLAIN physical type")
 
 def bool_cells_rev(bits: W.Bytes, acc: List<&2, T.Cell>) -> List<&2, T.Cell>:
@@ -407,9 +422,9 @@ def verify_crc(field: Maybe<&2, W.Value>, bytes: W.Bytes) -> W.R(Unit):
         expected : U32 <- W.as_int(v)
         W.check(U32.is_eq(expected, crc32(bytes, 4294967295)), "page checksum mismatch")
 
-def page() -> W.P(Page):
+def page(limit: U32) -> W.P(Page):
   do W.P<Page>:
-    h : W.Value <- W.fields(64, 0, Nil{})
+    h : W.Value <- W.fields_bounded(64, limit, 0, Nil{})
     +fs : List<&2, W.Field> <- W.lift(List<&2, W.Field>, W.as_fields(h))
     +uncompressed : U32 <- W.lift(U32, W.number(fs, 2))
     size : U32 <- W.lift(U32, W.number(fs, 3))
@@ -476,32 +491,40 @@ def dictionary(page: Page, leaf: Leaf, codec: U32) -> W.R(Dictionary):
     reversed : List<&2, T.Cell> <- complete(List<&2, T.Cell>, parsed)
     return Dict{dictionary_index(reversed, Nil{})}
 
-@unsafe def pages(bs: W.Bytes, +codec: U32, +leaf: Leaf, +dict: Dictionary, +left: U32, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
-  match bs:
-    case Nil{}:
+type PageLoop is Data:
+  PageLoop{rest: W.Bytes, left: U32, acc: List<&2, T.Cell>}
+
+def data_values(body: Payload, next: W.Bytes, leaf: Leaf, dict: Dictionary, left: U32, acc: List<&2, T.Cell>) -> W.R(PageLoop):
+  Payload{n, enc, +defined, data} = body
+  Leaf{_, p, tag, _, _} = leaf
+  do W.R<PageLoop>:
+    cells : List<&2, T.Cell> <- page_values(enc, present_count(defined), p, tag, dict, data)
+    updated : List<&2, T.Cell> <- add_values(defined, cells, acc)
+    return PageLoop{next, (left - n : U32), updated}
+
+def data_page(part: Page, next: W.Bytes, codec: U32, +leaf: Leaf, dict: Dictionary, +left: U32, acc: List<&2, T.Cell>) -> W.R(PageLoop):
+  Page{+fs, size, bytes} = part
+  Leaf{_, _, _, _, optional} = leaf
+  do W.R<PageLoop>:
+    tag : U32 <- W.number(fs, 1)
+    body : Payload <- payload(tag, fs, left, optional, codec, size, bytes)
+    data_values(body, next, leaf, dict, left, acc)
+
+def page_step(limit: U32, codec: U32, leaf: Leaf, dict: Dictionary, input: W.Bytes, left: U32, acc: List<&2, T.Cell>) -> W.R(PageLoop):
+  do W.R<PageLoop>:
+    +step : W.Step<Page> <- W.step(Page, page(limit, input))
+    data_page(W.parsed(Page, step), W.rest(Page, step), codec, leaf, dict, left, acc)
+
+def pages(fuel: Nat, +limit: U32, +codec: U32, +leaf: Leaf, +dict: Dictionary, state: W.R(PageLoop)) -> W.R(List<&2, T.Cell>):
+  match fuel state:
+    case _ Fail{err}: Fail{err}
+    case _ Done{PageLoop{Nil{}, left, acc}}:
       do W.R<List<&2, T.Cell>>:
         W.check(U32.is_zero(left), "missing data pages")
         return List.reverse(&2, T.Cell, acc)
-    case input:
-      do W.R<List<&2, T.Cell>>:
-        +step : W.Step<Page> <- W.step(Page, page(input))
-        data_page(W.parsed(Page, step), W.rest(Page, step), codec, leaf, dict, left, acc)
-
-@unsafe def data_page(part: Page, next: W.Bytes, +codec: U32, +leaf: Leaf, +dict: Dictionary, +left: U32, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
-  Page{+fs, size, bytes} = part
-  Leaf{_, _, _, _, optional} = leaf
-  do W.R<List<&2, T.Cell>>:
-    tag : U32 <- W.number(fs, 1)
-    body : Payload <- payload(tag, fs, left, optional, codec, size, bytes)
-    data_values(body, next, codec, leaf, dict, left, acc)
-
-@unsafe def data_values(body: Payload, next: W.Bytes, codec: U32, +leaf: Leaf, +dict: Dictionary, left: U32, acc: List<&2, T.Cell>) -> W.R(List<&2, T.Cell>):
-  Payload{n, enc, +defined, data} = body
-  Leaf{_, p, tag, _, _} = leaf
-  do W.R<List<&2, T.Cell>>:
-    cells : List<&2, T.Cell> <- page_values(enc, present_count(defined), p, tag, dict, data)
-    updated : List<&2, T.Cell> <- add_values(defined, cells, acc)
-    pages(next, codec, leaf, dict, (left - n : U32), updated)
+    case 0n Done{_}: W.fail(List<&2, T.Cell>, "page count exceeds chunk size")
+    case 1n+k Done{PageLoop{input, left, acc}}:
+      pages(k, limit, codec, leaf, dict, page_step(limit, codec, leaf, dict, input, left, acc))
 
 def offset_bytes(found: Maybe<&2, W.Bytes>) -> W.R(W.Bytes):
   match found:
@@ -525,7 +548,7 @@ def read_chunk(has_dict: Bool, +start: U32, +data_start: U32, +size: U32, body: 
       do W.R<List<&2, T.Cell>>:
         W.check(U32.is_ge(start, 4) || (U32.is_zero(start) && U32.is_zero(size)), "invalid data page offset")
         chunk : W.Bytes <- chunk_bytes(body, (U32.max(start, 4) - 4 : U32), size)
-        pages(chunk, codec, leaf, NoDict{}, n, Nil{})
+        pages(U32.to_nat(size), size, codec, leaf, NoDict{}, Done{PageLoop{chunk, n, Nil{}}})
     case True{}:
       do W.R<List<&2, T.Cell>>:
         # A zero-row chunk can consist solely of an empty dictionary page.
@@ -534,10 +557,11 @@ def read_chunk(has_dict: Bool, +start: U32, +data_start: U32, +size: U32, body: 
         W.check(U32.is_ge(start, 4) && (dict_only || U32.is_ge(data_start, start)) && U32.is_le(dict_size, size), "invalid dictionary/data offsets")
         chunk : W.Bytes <- chunk_bytes(body, (start - 4 : U32), size)
         +split : W.Step<W.Bytes> <- W.step(W.Bytes, W.take(dict_size, chunk))
-        segment : W.Bytes & Page <- page(W.parsed(W.Bytes, split))
+        segment : W.Bytes & Page <- page(dict_size, W.parsed(W.Bytes, split))
         dp : Page <- complete(Page, segment)
         dict : Dictionary <- dictionary(dp, leaf, codec)
-        pages(W.rest(W.Bytes, split), codec, leaf, dict, n, Nil{})
+        +data_size : U32 = (size - dict_size : U32)
+        pages(U32.to_nat(data_size), data_size, codec, leaf, dict, Done{PageLoop{W.rest(W.Bytes, split), n, Nil{}}})
 
 def path_matches(path: List<&2, W.Value>, name: String) -> W.R(Unit):
   match path:
@@ -563,8 +587,10 @@ def read_column(+body: Body, +leaf: Leaf, chunk: W.Value, +n: U32) -> W.R(List<&
     W.check(U32.is_eq(typ, p) && U32.is_eq(values, n), "column type or count differs from its schema or row group")
     size : U32 <- W.number(md, 7)
     +start : U32 <- W.number(md, 9)
-    dictionary_offset : U32 <- W.opt_num(md, 11, start)
-    read_chunk(Bool.not(W.no_field(md, 11)), dictionary_offset, start, size, body, codec, leaf, n)
+    +dict_opt : U32 <- W.opt_num(md, 11, 0)
+    +has_dict : Bool = U32.is_ne(dict_opt, 0)
+    chunk_start : U32 = Bool.pick(U32, has_dict, dict_opt, start)
+    read_chunk(has_dict, chunk_start, start, size, body, codec, leaf, n)
 
 def singleton_rows_go(cells: List<&2, T.Cell>, acc: Rows) -> Rows:
   match cells:
@@ -612,11 +638,12 @@ def groups(items: List<&2, W.Value>, +leaves: List<&2, Leaf>, +body: Body, +left
         others : Rows <- groups(rest, leaves, body, (left - n : U32))
         return List.append(&2, List<&2, T.Cell>, rows, others)
 
-def read_footer(metadata: W.Bytes, body: Body) -> W.R(T.Table):
+def read_footer(metadata: W.Bytes, size: U32, body: Body) -> W.R(T.Table):
   do W.R<T.Table>:
-    parsed : W.Bytes & W.Value <- W.fields(64, 0, Nil{}, metadata)
+    parsed : W.Bytes & W.Value <- W.fields_bounded(64, size, 0, Nil{}, metadata)
     root : W.Value <- complete(W.Value, parsed)
     +fs : List<&2, W.Field> <- W.as_fields(root)
+    W.check(W.no_field(fs, 8) && W.no_field(fs, 9), "encrypted Parquet files are unsupported")
     +version : U32 <- W.number(fs, 1)
     W.check(U32.is_eq(version, 1) || U32.is_eq(version, 2), "unsupported file metadata version")
     raw_schema : List<&2, W.Value> <- W.list(fs, 2)
@@ -645,5 +672,5 @@ def decode(bytes: W.Bytes) -> W.R(T.Table):
         +body_size : U32 = (length - 8 - size : U32)
         foot : W.Bytes <- offset_bytes(B.suffix(file, body_size))
         meta : W.Bytes & W.Bytes <- W.take(size, foot)
-        read_footer(Pair.snd(W.Bytes, W.Bytes, meta), Body{file, body_size})
+        read_footer(Pair.snd(W.Bytes, W.Bytes, meta), size, Body{file, body_size})
     case _: W.fail(T.Table, "missing PAR1 header")

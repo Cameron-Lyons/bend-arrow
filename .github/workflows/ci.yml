@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   test:
-    name: Native tests
+    name: Proofs, native, JS parity, and PyArrow interop
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,9 +47,58 @@ jobs:
           tar -xzf "$archive"
           echo "$PWD/bend/bin" >> "$GITHUB_PATH"
 
-      - name: Build and test
+      - name: Check termination proofs
+        env:
+          BEND_NO_TELEMETRY: '1'
+        run: |
+          bend package.bend --check-only
+          for f in src/*.bend; do
+            bend "$f" --check-only > /dev/null
+          done
+
+      - name: Build and run native tests
         env:
           CC: clang-23
           BEND_NO_TELEMETRY: '1'
         # Each Bend native compile needs most of the runner's memory.
         run: make -j1 test
+
+      - name: Verify Node .mjs codec parity
+        env:
+          CC: clang-23
+          BEND_NO_TELEMETRY: '1'
+        run: |
+          command -v node >/dev/null || sudo apt-get install -y --no-install-recommends nodejs
+          node --version
+          make -j1 build/ipc-interop
+          bend tests/ipc_interop.bend -o build/ipc-interop.mjs
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          count=0
+          for f in tests/fixtures/*.arrows tests/fixtures/*.parquet; do
+            case "$f" in
+              *.arrows) fmt=ipc ;;
+              *.parquet) fmt=parquet ;;
+            esac
+            base=$(basename "$f")
+            ./build/ipc-interop "$fmt" "$f" "$work/native-$count"
+            node tests/ipc_interop.mjs build/ipc-interop.mjs "$fmt" "$f" "$work/js-$count"
+            cmp "$work/native-$count.arrows" "$work/js-$count.arrows"
+            cmp "$work/native-$count.parquet" "$work/js-$count.parquet"
+            echo "Parity OK: $base"
+            count=$((count + 1))
+          done
+          test "$count" -eq 10
+
+      - name: Verify PyArrow interoperability
+        env:
+          CC: clang-23
+          BEND_NO_TELEMETRY: '1'
+        run: |
+          python3 -m venv "${RUNNER_TEMP}/pyarrow-venv" || {
+            sudo apt-get install -y --no-install-recommends python3-venv
+            python3 -m venv "${RUNNER_TEMP}/pyarrow-venv"
+          }
+          "${RUNNER_TEMP}/pyarrow-venv/bin/pip" install --no-cache-dir pyarrow
+          make -j1 test-interop PYTHON="${RUNNER_TEMP}/pyarrow-venv/bin/python"
+          "${RUNNER_TEMP}/pyarrow-venv/bin/python" tests/ipc_interop.py node tests/ipc_interop.mjs build/ipc-interop.mjs

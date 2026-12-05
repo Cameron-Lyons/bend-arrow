@@ -9,40 +9,37 @@ def Literals() -> Data:
 def Rows() -> Data:
   List<&2, Literals>
 
-def literals(parts: List<&2, L.Tokens>) -> L.Checked(Literals):
-  match parts:
-    case Nil{}: Done{Nil{}}
-    case h <> t:
-      do L.Checked<Literals>:
-        v : P.Literal <- P.literal(h)
-        vs : Literals <- literals(t)
-        return v <> vs
+type RowParse is Data:
+  NeedOpen{rows: Rows}
+  InRow{current: L.Tokens, cells: Literals, rows: Rows}
+  AfterClose{rows: Rows}
 
-@unsafe def row_end(found: Bool, rest: L.Tokens, row: Literals, acc: Rows) -> L.Checked(Rows):
-  match found:
-    case False{}: L.error(Rows, "expected comma or end after VALUES row")
-    case True{}:
-      match rest:
-        case Nil{}: Done{List.reverse(&2, Literals, row <> acc)}
-        case Con{L.Symbol{44}, tail}: parse_rows_go(tail, row <> acc)
-        case _: L.error(Rows, "expected comma or end after VALUES row")
+def row_token(state: RowParse, tok: L.Token) -> L.Checked(RowParse):
+  match state tok:
+    case NeedOpen{rows} L.Symbol{40}: Done{InRow{Nil{}, Nil{}, rows}}
+    case NeedOpen{_} _: L.error(RowParse, "expected parenthesized VALUES row")
+    case InRow{cur, cells, rows} L.Symbol{44}:
+      do L.Checked<RowParse>:
+        v : P.Literal <- P.typed_literal(List.reverse(&2, L.Token, cur))
+        return InRow{Nil{}, v <> cells, rows}
+    case InRow{cur, cells, rows} L.Symbol{41}:
+      do L.Checked<RowParse>:
+        v : P.Literal <- P.typed_literal(List.reverse(&2, L.Token, cur))
+        return AfterClose{List.reverse(&2, P.Literal, v <> cells) <> rows}
+    case InRow{cur, cells, rows} t: Done{InRow{t <> cur, cells, rows}}
+    case AfterClose{rows} L.Symbol{44}: Done{NeedOpen{rows}}
+    case AfterClose{_} _: L.error(RowParse, "expected comma or end after VALUES row")
 
-@unsafe def row_cells(r: L.Checked(Literals), found: Bool, rest: L.Tokens, acc: Rows) -> L.Checked(Rows):
-  match r:
-    case Fail{err}: Fail{err}
-    case Done{cells}: row_end(found, rest, cells, acc)
-
-@unsafe def row_body(s: P.Split, acc: Rows) -> L.Checked(Rows):
-  P.BeforeAfter{fields, found, rest} = s
-  row_cells(literals(P.segments(fields, Nil{}, Nil{})), found, rest, acc)
-
-@unsafe def parse_rows_go(tokens: L.Tokens, acc: Rows) -> L.Checked(Rows):
-  match tokens:
-    case Con{L.Symbol{40}, t}: row_body(P.split(t, L.Symbol{41}), acc)
-    case _: L.error(Rows, "expected parenthesized VALUES row")
+def parse_rows_go(tokens: L.Tokens, state: L.Checked(RowParse)) -> L.Checked(Rows):
+  match tokens state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{AfterClose{rows}}: Done{List.reverse(&2, Literals, rows)}
+    case Nil{} Done{NeedOpen{_}}: L.error(Rows, "expected parenthesized VALUES row")
+    case Nil{} Done{InRow{_, _, _}}: L.error(Rows, "expected comma or end after VALUES row")
+    case tok <> tail Done{st}: parse_rows_go(tail, row_token(st, tok))
 
 def parse_rows(tokens: L.Tokens) -> L.Checked(Rows):
-  parse_rows_go(tokens, Nil{})
+  parse_rows_go(tokens, Done{NeedOpen{Nil{}}})
 
 def drop_close(reversed: L.Tokens) -> L.Checked(L.Tokens):
   match reversed:
@@ -102,15 +99,14 @@ def finish(schema: List<&2, T.Column>) -> List<&2, T.Column>:
     case Nil{}: Nil{}
     case T.Column{name, +t} <> rest: T.Column{name, Bool.pick(String, String.eq(t, "NULL"), "INTEGER", t)} <> finish(rest)
 
-@unsafe def infer_step(next: L.Checked(List<&2, T.Column>), rest: Rows) -> L.Checked(List<&2, T.Column>):
-  match next:
-    case Fail{err}: Fail{err}
-    case Done{new_schema}: infer(rest, new_schema)
+def infer_go(rows: Rows, state: L.Checked(List<&2, T.Column>)) -> L.Checked(List<&2, T.Column>):
+  match rows state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{schema}: Done{schema}
+    case h <> t Done{schema}: infer_go(t, merge_row(schema, h))
 
-@unsafe def infer(rows: Rows, schema: List<&2, T.Column>) -> L.Checked(List<&2, T.Column>):
-  match rows:
-    case Nil{}: Done{schema}
-    case h <> t: infer_step(merge_row(schema, h), t)
+def infer(rows: Rows, schema: List<&2, T.Column>) -> L.Checked(List<&2, T.Column>):
+  infer_go(rows, Done{schema})
 
 def cells(row: Literals) -> List<&2, T.Cell>:
   match row:

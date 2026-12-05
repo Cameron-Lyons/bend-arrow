@@ -1,5 +1,0 @@
-The former native implementation distributed acknowledgements for the Apache
-Arrow C interface (Apache 2.0) and DuckDB (MIT). Their license texts are
-retained here for reference. The Bend implementation reads and writes Apache
-Arrow IPC streams and Apache Parquet files using their public format
-specifications.

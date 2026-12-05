@@ -1,5 +1,5 @@
 import Base
-import ../src/duckdb.bend as DB
+import ../src/db.bend as DB
 import ../src/table.bend as T
 import ../src/arrow.bend as Arrow
 import ../src/parquet.bend as Parquet

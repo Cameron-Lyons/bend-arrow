@@ -214,6 +214,146 @@ def check_projection_and_constants() -> IO(Unit):
     assert(fails("select * from range(4) where false and missing = 1"), "constant folding skipped WHERE column binding")
     assert(fails("select * from range(4) where true or (range = 'bad')"), "constant folding skipped WHERE type checking")
 
+def col_types_eq(cols: List<&2, T.Column>, want: List<&2, String>) -> Bool:
+  match cols want:
+    case Nil{} Nil{}: True{}
+    case T.Column{_, k} <> ct w <> wt: String.eq(k, w) && col_types_eq(ct, wt)
+    case _ _: False{}
+
+def col_names_eq(cols: List<&2, T.Column>, want: List<&2, String>) -> Bool:
+  match cols want:
+    case Nil{} Nil{}: True{}
+    case T.Column{n, _} <> ct w <> wt: String.eq(n, w) && col_names_eq(ct, wt)
+    case _ _: False{}
+
+def blob_null(t: T.Table) -> Bool:
+  match t:
+    case T.Table{T.Column{n, k} <> Nil{}, (T.Null{} <> Nil{}) <> Nil{}}:
+      String.eq(n, "b") && String.eq(k, "BLOB")
+    case _: False{}
+
+def signed_eq(c: T.Cell, hi: U32, lo: U32) -> Bool:
+  match c:
+    case T.Signed{h, l}: U32.is_eq(h, hi) && U32.is_eq(l, lo)
+    case _: False{}
+
+def is_null_cell(c: T.Cell) -> Bool:
+  match c:
+    case T.Null{}: True{}
+    case _: False{}
+
+def narrow_casts(t: T.Table) -> Bool:
+  match t:
+    case T.Table{cols, [a, b, c, d, e, f] <> Nil{}}:
+      col_types_eq(cols, ["TINYINT", "TINYINT", "SMALLINT", "SMALLINT", "TINYINT", "SMALLINT"])
+        && signed_eq(a, 4294967295, 4294967168)
+        && signed_eq(b, 0, 127)
+        && signed_eq(c, 4294967295, 4294934528)
+        && signed_eq(d, 0, 32767)
+        && is_null_cell(e)
+        && is_null_cell(f)
+    case _: False{}
+
+def widened_casts(t: T.Table) -> Bool:
+  match t:
+    case T.Table{cols, [a, b, c, d, e] <> Nil{}}:
+      col_types_eq(cols, ["SMALLINT", "INTEGER", "BIGINT", "INTEGER", "BIGINT"])
+        && signed_eq(a, 0, 5)
+        && signed_eq(b, 0, 5)
+        && signed_eq(c, 0, 5)
+        && signed_eq(d, 4294967295, 4294967196)
+        && signed_eq(e, 4294967295, 4294967196)
+    case _: False{}
+
+def typed_values_table(t: T.Table) -> Bool:
+  match t:
+    case T.Table{+cols, [a, b, c, T.Unsigned{uh, ul}, T.Float{fv}, f] <> Nil{}}:
+      col_names_eq(cols, ["a", "b", "c", "d", "e", "f"])
+        && col_types_eq(cols, ["TINYINT", "SMALLINT", "BIGINT", "UTINYINT", "FLOAT", "BLOB"])
+        && signed_eq(a, 0, 1)
+        && signed_eq(b, 0, 2)
+        && signed_eq(c, 0, 3)
+        && U32.is_eq(uh, 0) && U32.is_eq(ul, 4)
+        && F32.is_eq(fv, 1.5)
+        && is_null_cell(f)
+    case _: False{}
+
+def check_casts_and_limits() -> IO(Unit):
+  do IO<Unit>:
+    bn : T.Table <- checked("SELECT NULL::BLOB AS b")
+    assert(blob_null(bn), "NULL::BLOB failed")
+    assert(fails("SELECT *"), "SELECT * without FROM accepted")
+    assert(fails("SELECT * WHERE true"), "SELECT * WHERE without FROM accepted")
+    nc : T.Table <- checked("SELECT -128::TINYINT, 127::TINYINT, -32768::SMALLINT, 32767::SMALLINT, NULL::TINYINT, NULL::SMALLINT")
+    assert(narrow_casts(nc), "TINYINT/SMALLINT literal casts failed")
+    wc : T.Table <- checked("SELECT a::SMALLINT, a::INTEGER, a::BIGINT, b::INTEGER, b::BIGINT FROM (VALUES (5::TINYINT, -100::SMALLINT)) AS t(a, b)")
+    assert(widened_casts(wc), "TINYINT/SMALLINT widening casts failed")
+    tv : T.Table <- checked("SELECT * FROM (VALUES (1::TINYINT, 2::SMALLINT, 3::BIGINT, 4::UTINYINT, 1.5::FLOAT, NULL::BLOB)) AS t(a, b, c, d, e, f)")
+    assert(typed_values_table(tv), "typed VALUES literals failed")
+    w1 : T.Table <- checked("SELECT a FROM (VALUES (1::TINYINT), (2::TINYINT), (3::TINYINT)) AS t(a) WHERE a >= 2::TINYINT AND a < 100::SMALLINT ORDER BY a")
+    assert(ordered_ids(w1, [2, 3]), "typed WHERE TINYINT/SMALLINT casts failed")
+    w2 : T.Table <- checked("SELECT id FROM (VALUES (1, 1.5::FLOAT), (2, 2.5::FLOAT)) AS t(id, x) WHERE x = 2.5::FLOAT")
+    assert(ordered_ids(w2, [2]), "typed WHERE FLOAT cast failed")
+    w3 : T.Table <- checked("SELECT id FROM (VALUES (1, 10::UTINYINT), (2, 200::UTINYINT)) AS t(id, u) WHERE u > 50::UTINYINT")
+    assert(ordered_ids(w3, [2]), "typed WHERE UTINYINT cast failed")
+    assert(fails("SELECT 128::TINYINT"), "TINYINT upper overflow accepted")
+    assert(fails("SELECT -129::TINYINT"), "TINYINT lower overflow accepted")
+    assert(fails("SELECT 32768::SMALLINT"), "SMALLINT upper overflow accepted")
+    assert(fails("SELECT -32769::SMALLINT"), "SMALLINT lower overflow accepted")
+    assert(fails("SELECT 1.5::TINYINT"), "decimal TINYINT cast accepted")
+    assert(fails("SELECT x::TINYINT FROM (VALUES (1)) AS t(x)"), "narrowing INTEGER->TINYINT column cast accepted")
+    assert(fails("SELECT * FROM (VALUES (128::TINYINT)) AS t(a)"), "overflowing VALUES cast accepted")
+    assert(fails("SELECT * FROM (VALUES (1::VARCHAR)) AS t(a)"), "invalid VALUES cast accepted")
+    assert(fails("SELECT * FROM (VALUES (1::TINYINT)) AS t(a) WHERE a = 128::TINYINT"), "overflowing WHERE cast accepted")
+    assert(fails("SELECT * FROM (VALUES (1.5::FLOAT)) AS t(x) WHERE x = 1.5::DOUBLE"), "mismatched FLOAT/DOUBLE WHERE cast accepted")
+    assert(fails("SELECT * FROM range(1048577)"), "range exceeding 1048576 cap accepted")
+
+def float_from_bits(x: U32) -> F32:
+  U32{w} = x
+  F32{w}
+
+def check_nan_order_and_filter() -> IO(Unit):
+  # FLOAT bits: -Inf=0xFF800000, +Inf=0x7F800000, qNaN=0x7FC00000.
+  # DOUBLE hi/lo: -Inf=(0xFFF00000,0), -0.0=(0x80000000,0), +0.0=(0,0), +Inf=(0x7FF00000,0), qNaN=(0x7FF80000,0).
+  f_ninf : T.Cell = T.Float{float_from_bits(4286578688)}
+  f_pinf : T.Cell = T.Float{float_from_bits(2139095040)}
+  +f_nan : T.Cell = T.Float{float_from_bits(2143289344)}
+  d_ninf : T.Cell = T.Double{4293918720, 0}
+  d_nzero : T.Cell = T.Double{2147483648, 0}
+  d_pzero : T.Cell = T.Double{0, 0}
+  d_pinf : T.Cell = T.Double{2146435072, 0}
+  +d_nan : T.Cell = T.Double{2146959360, 0}
+  cols : List<&2, T.Column> = [T.Column{"id", "INTEGER"}, T.Column{"f", "FLOAT"}, T.Column{"d", "DOUBLE"}]
+  rows : T.Rows = [
+    [T.Signed{0, 1}, f_nan, d_nan],
+    [T.Signed{0, 2}, T.Null{}, T.Null{}],
+    [T.Signed{0, 3}, T.Float{1.0}, d_pzero],
+    [T.Signed{0, 4}, f_ninf, d_ninf],
+    [T.Signed{0, 5}, f_pinf, d_pinf],
+    [T.Signed{0, 6}, T.Float{0.0}, d_nzero],
+    [T.Signed{0, 7}, f_nan, d_nan]]
+  +env : List<&2, SQL.Entry> = [SQL.Entry{"reals", T.Table{cols, rows}}]
+  do IO<Unit>:
+    f_asc : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id, f FROM reals ORDER BY f ASC, id ASC", env)))
+    assert(ordered_ids(f_asc, [4, 6, 3, 5, 1, 7, 2]), "FLOAT NaN ASC ordering changed")
+    f_desc : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id, f FROM reals ORDER BY f DESC, id ASC", env)))
+    assert(ordered_ids(f_desc, [1, 7, 5, 3, 6, 4, 2]), "FLOAT NaN DESC ordering changed")
+    d_asc : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id, d FROM reals ORDER BY d ASC, id ASC", env)))
+    assert(ordered_ids(d_asc, [4, 3, 6, 5, 1, 7, 2]), "DOUBLE NaN ASC ordering changed")
+    d_desc : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id, d FROM reals ORDER BY d DESC, id ASC", env)))
+    assert(ordered_ids(d_desc, [1, 7, 5, 3, 6, 4, 2]), "DOUBLE NaN DESC ordering changed")
+    # Total-order WHERE: NaN > +Inf > finite; NULL never matches comparison predicates.
+    f_gt : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id FROM reals WHERE f > 1.0 ORDER BY id", env)))
+    assert(ordered_ids(f_gt, [1, 5, 7]), "FLOAT WHERE > 1.0 did not match +Inf and NaN")
+    f_le : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id FROM reals WHERE f <= 1.0 ORDER BY id", env)))
+    assert(ordered_ids(f_le, [3, 4, 6]), "FLOAT WHERE <= 1.0 matched +Inf, NaN, or NULL")
+    d_gt : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id FROM reals WHERE d > 0.0 ORDER BY id", env)))
+    assert(ordered_ids(d_gt, [1, 5, 7]), "DOUBLE WHERE > 0.0 did not match +Inf and NaN")
+    d_eq : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT id FROM reals WHERE d = 0.0 ORDER BY id", env)))
+    assert(ordered_ids(d_eq, [3, 6]), "DOUBLE WHERE = 0.0 did not equate -0.0 and +0.0")
+    d_grp : T.Table <- IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query("SELECT count(*) AS n FROM reals GROUP BY d ORDER BY n DESC", env)))
+    assert(ordered_ids(d_grp, [2, 2, 1, 1, 1]), "DOUBLE GROUP BY did not merge NaN or +-0.0 groups")
+
 def main() -> IO(Unit):
   do IO<Unit>:
     a : T.Table <- checked("select sum(n)::bigint AS total, count(*) from (values (12), (7), (NULL), (2)) as t(n) where n >= 7 OR n is null;")
@@ -243,4 +383,6 @@ def main() -> IO(Unit):
     check_bindings()
     check_untyped_values()
     check_projection_and_constants()
+    check_casts_and_limits()
+    check_nan_order_and_filter()
     IO.print("SQL queries passed")

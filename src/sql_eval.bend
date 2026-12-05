@@ -80,7 +80,7 @@ def cast_type(cast: Maybe<&2, String>, src: Bound, label: String, +old: String) 
     case None{}: Done{Out{src, T.Column{label, old}}}
     case Some{+typ}:
       +source = P.canonical_type(old)
-      allowed = String.eq(source, typ) || (String.eq(source, "INTEGER") && String.eq(typ, "BIGINT")) || (String.eq(source, "NULL") && (V.integer_kind(typ) || P.unsigned_kind(typ) || String.eq(typ, "VARCHAR") || String.eq(typ, "BOOLEAN") || String.eq(typ, "FLOAT") || String.eq(typ, "DOUBLE")))
+      allowed = String.eq(source, typ) || P.signed_widens(source, typ) || (String.eq(source, "NULL") && P.supported_null_cast(typ))
       P.expect(Output, allowed, Out{src, T.Column{label, typ}}, "unsupported SQL cast")
 
 def with_cast(col: Output, name: Maybe<&2, String>, cast: Maybe<&2, String>) -> L.Checked(Output):

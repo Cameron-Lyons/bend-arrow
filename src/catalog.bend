@@ -69,35 +69,35 @@ def unique_upper(cols: List<&2, T.Column>, +upper: String) -> Bool:
 def unique(cols: List<&2, T.Column>, name: String) -> Bool:
   unique_upper(cols, String.to_upper(name))
 
-@unsafe def def_after_type(sep: L.Tokens, +name: String, t: String) -> L.Checked(List<&2, T.Column>):
-  match sep:
-    case L.Symbol{41} <> Nil{}:
+def definitions(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
+  match tokens:
+    case L.Name{name} <> L.Name{t} <> L.Symbol{41} <> Nil{}:
       do L.Checked<List<&2, T.Column>>:
         kind : String <- sql_type(String.to_upper(t))
         return [T.Column{name, kind}]
-    case L.Symbol{44} <> tail:
+    case L.Name{+name} <> L.Name{t} <> L.Symbol{44} <> tail:
       do L.Checked<List<&2, T.Column>>:
         kind : String <- sql_type(String.to_upper(t))
         +rest : List<&2, T.Column> <- definitions(tail)
         P.expect(List<&2, T.Column>, unique(rest, name), T.Column{name, kind} <> rest, "duplicate column")
     case _: L.error(List<&2, T.Column>, "expected column name and type")
 
-@unsafe def def_type(name: String, rest: L.Tokens) -> L.Checked(List<&2, T.Column>):
-  match rest:
-    case L.Name{t} <> after: def_after_type(after, name, t)
-    case _: L.error(List<&2, T.Column>, "expected column name and type")
+def unique_columns(cols: List<&2, T.Column>) -> Bool:
+  match cols:
+    case Nil{}: True{}
+    case T.Column{name, _} <> +rest: unique(rest, name) && unique_columns(rest)
 
-@unsafe def definitions(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
-  match tokens:
-    case L.Name{name} <> rest: def_type(name, rest)
-    case _: L.error(List<&2, T.Column>, "expected column name and type")
+def table_columns(table: T.Table) -> List<&2, T.Column>:
+  T.Table{cols, _} = table
+  cols
 
 def create_as(is_as: Bool, name: String, tail: L.Tokens, +catalog: Catalog, temp: Bool, external: Entries) -> L.Checked(Catalog):
   match is_as:
     case False{}: L.error(Catalog, "expected CREATE TABLE name (...) or AS SELECT")
     case True{}:
       do L.Checked<Catalog>:
-        table : T.Table <- SQL.query_tokens(tail, List.append(&2, SQL.Entry, external, visible(catalog)))
+        +table : T.Table <- SQL.query_tokens(tail, List.append(&2, SQL.Entry, external, visible(catalog)))
+        _ : Unit <- P.expect(Unit, unique_columns(table_columns(table)), Unit{}, "duplicate column")
         add(catalog, name, table, temp)
 
 def create_body(rest: L.Tokens, name: String, catalog: Catalog, temp: Bool, external: Entries) -> L.Checked(Catalog):
@@ -178,24 +178,27 @@ def change_table(change: Change, key: String, table: T.Table, tail: Entries) -> 
         result : M.ResultRows <- M.apply(op, condition, cols, rows)
         return updated_entry(result, cols, key, tail)
 
-def prepend(entry: SQL.Entry, change: Changed) -> Changed:
+def prepend_rev(rev: Entries, change: Changed) -> Changed:
   match change:
     case Missing{}: Missing{}
-    case Changed{entries, dirty}: Changed{entry <> entries, dirty}
+    case Changed{entries, dirty}: Changed{List.reverse.go(&2, SQL.Entry, rev, entries), dirty}
 
-@unsafe def change_entry(found: Bool, key: String, table: T.Table, tail: Entries, upper: String, change: Change) -> L.Checked(Changed):
+def change_branch(found: Bool, key: String, table: T.Table, tail: Entries, change: Change, rev: Entries, more: Unit -> L.Checked(Changed)) -> L.Checked(Changed):
   match found:
-    case True{}: change_table(change, key, table, tail)
-    case False{}:
+    case True{}:
       do L.Checked<Changed>:
-        result : Changed <- change_entries_upper(tail, upper, change)
-        return prepend(SQL.Entry{key, table}, result)
+        result : Changed <- change_table(change, key, table, tail)
+        return prepend_rev(rev, result)
+    case False{}: more(Unit{})
 
-@unsafe def change_entries_upper(xs: Entries, +upper: String, change: Change) -> L.Checked(Changed):
+def change_entries_go(xs: Entries, +upper: String, +change: Change, +rev: Entries) -> L.Checked(Changed):
   match xs:
     case Nil{}: Done{Missing{}}
-    case SQL.Entry{+key, table} <> tail:
-      change_entry(String.eq(String.to_upper(key), upper), key, table, tail, upper, change)
+    case SQL.Entry{+key, +table} <> +tail:
+      change_branch(String.eq(String.to_upper(key), upper), key, table, tail, change, rev, _ => change_entries_go(tail, upper, change, SQL.Entry{key, table} <> rev))
+
+def change_entries_upper(xs: Entries, upper: String, change: Change) -> L.Checked(Changed):
+  change_entries_go(xs, upper, change, Nil{})
 
 def change_entries(xs: Entries, name: String, change: Change) -> L.Checked(Changed):
   change_entries_upper(xs, String.to_upper(name), change)

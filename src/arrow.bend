@@ -1,6 +1,6 @@
 import Base
 import ./table.bend as T
-import ./duckdb.bend as DB
+import ./db.bend as DB
 import ./file_bytes.bend as F
 import ./ipc_write.bend as Writer
 import ./ipc_read.bend as Reader
@@ -40,16 +40,34 @@ def next(stream: Stream) -> Step:
 def close(stream: Stream) -> IO(F.Outcome(Unit)):
   IO.pure(F.Outcome(Unit), Done{Unit{}})
 
-def write(stream: Stream, path: String) -> IO(F.Outcome(Unit)):
-  Stream{table} = stream
-  F.create(path, Writer.encode(table))
+def from_table(table: T.Table) -> Stream:
+  Stream{table}
 
-def decoded(r: F.Outcome(F.Bytes)) -> F.Outcome(Stream):
+def to_table(stream: Stream) -> T.Table:
+  Stream{table} = stream
+  table
+
+def schema(stream: Stream) -> Stream & List<&2, T.Column>:
+  Stream{T.Table{+cols, rows}} = stream
+  (Stream{T.Table{cols, rows}}, cols)
+
+def decode_table(r: F.Outcome(F.Bytes)) -> F.Outcome(T.Table):
   match r:
     case Fail{err}: Fail{err}
-    case Done{bs}: wrap(Reader.decode(bs))
+    case Done{bs}: Reader.decode(bs)
+
+def read_table(path: String) -> IO(F.Outcome(T.Table)):
+  do IO<F.Outcome(T.Table)>:
+    bytes : F.Outcome(F.Bytes) <- F.read(path)
+    return decode_table(bytes)
+
+def write_table(table: T.Table, path: String) -> IO(F.Outcome(Unit)):
+  F.create(path, Writer.encode(table))
+
+def write(stream: Stream, path: String) -> IO(F.Outcome(Unit)):
+  write_table(to_table(stream), path)
 
 def read(path: String) -> IO(F.Outcome(Stream)):
   do IO<F.Outcome(Stream)>:
-    bytes : F.Outcome(F.Bytes) <- F.read(path)
-    return decoded(bytes)
+    table : F.Outcome(T.Table) <- read_table(path)
+    return wrap(table)

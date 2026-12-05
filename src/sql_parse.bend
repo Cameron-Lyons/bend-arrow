@@ -12,18 +12,23 @@ def delimiter(token: L.Token, key: L.Token) -> Bool:
     case L.Symbol{x} L.Symbol{y}: U32.is_eq(x, y)
     case _ _: False{}
 
-@unsafe def split_step(found: Bool, h: L.Token, tail: L.Tokens, key: L.Token, acc: L.Tokens) -> Split:
-  match found:
-    case True{}: BeforeAfter{List.reverse(&2, L.Token, acc), True{}, tail}
-    case False{}: split_go(tail, key, h <> acc)
+type SplitState is Data:
+  SplitDone{result: Split}
+  SplitCont{acc: L.Tokens}
 
-@unsafe def split_go(tokens: L.Tokens, +key: L.Token, acc: L.Tokens) -> Split:
-  match tokens:
-    case Nil{}: BeforeAfter{List.reverse(&2, L.Token, acc), False{}, Nil{}}
-    case +h <> t: split_step(delimiter(h, key), h, t, key, acc)
+def split_step(found: Bool, h: L.Token, tail: L.Tokens, acc: L.Tokens) -> SplitState:
+  match found:
+    case True{}: SplitDone{BeforeAfter{List.reverse(&2, L.Token, acc), True{}, tail}}
+    case False{}: SplitCont{h <> acc}
+
+def split_go(tokens: L.Tokens, +key: L.Token, state: SplitState) -> Split:
+  match tokens state:
+    case _ SplitDone{res}: res
+    case Nil{} SplitCont{acc}: BeforeAfter{List.reverse(&2, L.Token, acc), False{}, Nil{}}
+    case +h <> +t SplitCont{acc}: split_go(t, key, split_step(delimiter(h, key), h, t, acc))
 
 def split(tokens: L.Tokens, key: L.Token) -> Split:
-  split_go(tokens, key, Nil{})
+  split_go(tokens, key, SplitCont{Nil{}})
 
 def expect(-A: Type, ok: Bool, value: A, error: String) -> L.Checked(A):
   match ok:
@@ -41,21 +46,23 @@ def integer_type(+hi: U32, +lo: U32) -> String:
 type Words is Data:
   Words{hi: U32, lo: U32}
 
-@unsafe def decimal_step(valid: Bool, rest: String, hi: U32, lo: U32) -> L.Checked(Words):
-  match valid:
-    case True{}: decimal(rest, hi, lo)
-    case False{}: L.error(Words, "invalid or overflowing integer literal")
+def decimal_step(+d: U32, w: Words) -> L.Checked(Words):
+  Words{+hi, +lo} = w
+  # Split the low word so multiplying it by ten retains the carry.
+  +low = U32.add(U32.mul(U32.and(lo, 65535), 10), U32.sub(d, 48))
+  +mid = U32.add(U32.mul(U32.shrn(lo, 16n), 10), U32.shrn(low, 16n))
+  +carry = U32.shrn(mid, 16n)
+  valid = Char.is_digit(Chr{d}) && U32.is_le(hi, U32.div(U32.sub(4294967295, carry), 10))
+  expect(Words, valid, Words{U32.add(U32.mul(hi, 10), carry), U32.or(U32.shln(mid, 16n), U32.and(low, 65535))}, "invalid or overflowing integer literal")
 
-@unsafe def decimal(digits: String, +hi: U32, +lo: U32) -> L.Checked(Words):
-  match digits:
-    case SNil{}: Done{Words{hi, lo}}
-    case SCon{Chr{+d}, rest}:
-      # Split the low word so multiplying it by ten retains the carry.
-      +low = U32.add(U32.mul(U32.and(lo, 65535), 10), U32.sub(d, 48))
-      +mid = U32.add(U32.mul(U32.shrn(lo, 16n), 10), U32.shrn(low, 16n))
-      +carry = U32.shrn(mid, 16n)
-      valid = Char.is_digit(Chr{d}) && U32.is_le(hi, U32.div(U32.sub(4294967295, carry), 10))
-      decimal_step(valid, rest, U32.add(U32.mul(hi, 10), carry), U32.or(U32.shln(mid, 16n), U32.and(low, 65535)))
+def decimal_go(digits: String, state: L.Checked(Words)) -> L.Checked(Words):
+  match digits state:
+    case _ Fail{err}: Fail{err}
+    case SNil{} Done{w}: Done{w}
+    case SCon{Chr{d}, rest} Done{w}: decimal_go(rest, decimal_step(d, w))
+
+def decimal(digits: String, hi: U32, lo: U32) -> L.Checked(Words):
+  decimal_go(digits, Done{Words{hi, lo}})
 
 def signed_pos(ok: Bool, +hi: U32, +lo: U32, label: String) -> L.Checked(Literal):
   match ok:
@@ -89,6 +96,38 @@ def unsigned_limit(+kind: String) -> U32:
 
 def unsigned_kind(+kind: String) -> Bool:
   String.eq(kind, "UTINYINT") || String.eq(kind, "USMALLINT") || String.eq(kind, "UINTEGER") || String.eq(kind, "UBIGINT")
+
+def narrow_signed_kind(+kind: String) -> Bool:
+  String.eq(kind, "TINYINT") || String.eq(kind, "SMALLINT")
+
+def signed_rank(kind: String) -> U32:
+  match kind:
+    case "TINYINT": 1
+    case "SMALLINT": 2
+    case "INT": 3
+    case "INTEGER": 3
+    case "BIGINT": 4
+    case _: 0
+
+def signed_widens(source: String, target: String) -> Bool:
+  +sr = signed_rank(source)
+  +tr = signed_rank(target)
+  U32.is_ne(sr, 0) && U32.is_ne(tr, 0) && U32.is_le(sr, tr)
+
+def supported_null_cast(+typ: String) -> Bool:
+  U32.is_ne(signed_rank(typ), 0) || unsigned_kind(typ) || String.eq(typ, "VARCHAR") || String.eq(typ, "BOOLEAN") || String.eq(typ, "FLOAT") || String.eq(typ, "DOUBLE") || String.eq(typ, "BLOB")
+
+def narrow_signed_fits(kind: String, +hi: U32, +lo: U32) -> Bool:
+  match kind:
+    case "TINYINT": (U32.is_zero(hi) && U32.is_le(lo, 127)) || (U32.is_eq(hi, 4294967295) && U32.is_ge(lo, 4294967168))
+    case "SMALLINT": (U32.is_zero(hi) && U32.is_le(lo, 32767)) || (U32.is_eq(hi, 4294967295) && U32.is_ge(lo, 4294934528))
+    case _: False{}
+
+def narrow_signed_value(lit: Literal, +kind: String) -> L.Checked(Literal):
+  match lit:
+    case Lit{T.Signed{+hi, +lo}, _, label}:
+      expect(Literal, narrow_signed_fits(kind, hi, lo), Lit{T.Signed{hi, lo}, kind, label}, "signed literal exceeds its target type")
+    case _: L.error(Literal, "unsupported SQL cast")
 
 def unsigned_value(words: Words, +kind: String, label: String) -> L.Checked(Literal):
   Words{+hi, +lo} = words
@@ -200,10 +239,15 @@ def alias(found: Bool, rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
 def canonical_type(+kind: String) -> String:
   Bool.pick(String, String.eq(kind, "INT"), "INTEGER", kind)
 
-def cast_tail(rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
+def cast_type_name(rest: L.Tokens) -> L.Checked(String):
   match rest:
-    case Con{L.Symbol{58}, Con{L.Name{name}, Nil{}}}: Done{Some{canonical_type(String.to_upper(name))}}
-    case _: L.error(Maybe<&2, String>, "expected ::TYPE")
+    case Con{L.Symbol{58}, Con{L.Name{name}, Nil{}}}: Done{canonical_type(String.to_upper(name))}
+    case _: L.error(String, "expected ::TYPE")
+
+def cast_tail(rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
+  do L.Checked<Maybe<&2, String>>:
+    name : String <- cast_type_name(rest)
+    return Some{name}
 
 def cast_none(rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
   match rest:
@@ -215,6 +259,18 @@ def cast(found: Bool, rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
     case True{}: cast_tail(rest)
     case False{}: cast_none(rest)
 
+def signed_or_real_expr(+kind: String, +whole: String, +negative: Bool, narrow: Bool) -> L.Checked(Expr):
+  match narrow:
+    case True{}:
+      do L.Checked<Expr>:
+        lit : Literal <- integer(whole, negative)
+        narrowed : Literal <- narrow_signed_value(lit, kind)
+        return Constant{narrowed}
+    case False{}:
+      do L.Checked<Expr>:
+        value : Literal <- real_literal(whole, "0", negative, kind)
+        return Constant{value}
+
 def numeric_expr(+kind: String, +whole: String, +negative: Bool, unsigned: Bool) -> L.Checked(Expr):
   match unsigned:
     case True{}:
@@ -223,10 +279,7 @@ def numeric_expr(+kind: String, +whole: String, +negative: Bool, unsigned: Bool)
         w : Words <- decimal(whole, 0, 0)
         value : Literal <- unsigned_value(w, kind, whole)
         return Constant{value}
-    case False{}:
-      do L.Checked<Expr>:
-        value : Literal <- real_literal(whole, "0", negative, kind)
-        return Constant{value}
+    case False{}: signed_or_real_expr(kind, whole, negative, narrow_signed_kind(kind))
 
 def cast_number(whole: String, tail: L.Tokens, negative: Bool, +kind: String, orig: L.Tokens) -> L.Checked(Expr):
   match tail:
@@ -257,8 +310,33 @@ def typed_expr(cast: Maybe<&2, String>, tokens: L.Tokens) -> L.Checked(Expr):
   match cast:
     case None{}: expression(tokens)
     case Some{+kind}:
-      numeric = unsigned_kind(kind) || String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE")
+      numeric = unsigned_kind(kind) || narrow_signed_kind(kind) || String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE")
       typed_branch(numeric, tokens, kind)
+
+def literal_from_expr(e: Expr) -> L.Checked(Literal):
+  match e:
+    case Constant{lit}: Done{lit}
+    case _: bad_literal()
+
+def cast_literal_checked(lit: Literal, +target: String) -> L.Checked(Literal):
+  Lit{cell, +old, label} = lit
+  +source = canonical_type(old)
+  allowed = String.eq(source, target) || signed_widens(source, target) || (String.eq(source, "NULL") && supported_null_cast(target))
+  expect(Literal, allowed, Lit{cell, target, label}, "unsupported SQL cast")
+
+def typed_literal_split(s: Split) -> L.Checked(Literal):
+  BeforeAfter{body, has_cast, cast_tokens} = s
+  match has_cast:
+    case False{}: literal(body)
+    case True{}:
+      do L.Checked<Literal>:
+        +target : String <- cast_type_name(cast_tokens)
+        e : Expr <- typed_expr(Some{target}, body)
+        lit : Literal <- literal_from_expr(e)
+        cast_literal_checked(lit, target)
+
+def typed_literal(tokens: L.Tokens) -> L.Checked(Literal):
+  typed_literal_split(split(tokens, L.Symbol{58}))
 
 def item_cast(s: Split, has_alias: Bool, alias_tokens: L.Tokens) -> L.Checked(Item):
   BeforeAfter{expr, has_cast, cast_tokens} = s

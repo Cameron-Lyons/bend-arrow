@@ -62,24 +62,26 @@ def byte(bs: Bytes()) -> R(Bytes() & U32):
     case h <> t: Done{(t, h)}
     case Nil{}: fail(Bytes() & U32, "unexpected end of input")
 
-@unsafe def take.go(n: U32, bs: Bytes(), acc: Bytes()) -> R(Bytes() & Bytes()):
-  match n:
-    case 0: Done{(bs, List.reverse(&2, U32, acc))}
-    case positive:
-      match bs:
-        case Nil{}: fail(Bytes() & Bytes(), "truncated byte span")
-        case h <> t: take.go((positive - 1 : U32), t, h <> acc)
+def take_go(bs: Bytes(), n: U32, acc: Bytes()) -> R(Bytes() & Bytes()):
+  match bs n:
+    case rest 0: Done{(rest, List.reverse(&2, U32, acc))}
+    case h <> t positive: take_go(t, (positive - 1 : U32), h <> acc)
+    case Nil{} _: fail(Bytes() & Bytes(), "truncated byte span")
+
+def take.go(n: U32, bs: Bytes(), acc: Bytes()) -> R(Bytes() & Bytes()):
+  take_go(bs, n, acc)
 
 def take(n: U32) -> P(Bytes()):
-  bs => take.go(n, bs, Nil{})
+  bs => take_go(bs, n, Nil{})
 
-@unsafe def skip(n: U32, bs: Bytes()) -> R(Bytes()):
-  match n:
-    case 0: Done{bs}
-    case positive:
-      match bs:
-        case Nil{}: fail(Bytes(), "offset outside the file")
-        case _ <> t: skip((positive - 1 : U32), t)
+def skip_go(bs: Bytes(), n: U32) -> R(Bytes()):
+  match bs n:
+    case rest 0: Done{rest}
+    case _ <> t positive: skip_go(t, (positive - 1 : U32))
+    case Nil{} _: fail(Bytes(), "offset outside the file")
+
+def skip(n: U32, bs: Bytes()) -> R(Bytes()):
+  skip_go(bs, n)
 
 def little(bs: Bytes) -> U32:
   match bs:
@@ -103,25 +105,34 @@ def varint.finish(word: U32, small: Bool) -> Number:
     case True{}: Small{word}
     case False{}: Wide{}
 
-@unsafe def varint.cont(ok: Bool, shift: U32, +mult: U32, acc: U32, h: U32, tail: Bytes()) -> R(Bytes() & Number):
+type VarintState is Type:
+  VarintDone{result: R(Bytes() & Number)}
+  VarintCont{shift: U32, mult: U32, acc: U32}
+
+def varint.cont(ok: Bool, shift: U32, +mult: U32, acc: U32, h: U32) -> VarintState:
   match ok:
-    case True{}: varint.go((shift + 7 : U32), (mult << 7n : U32), U32.or(acc, (U32.and(h, 127) * mult : U32)), tail)
-    case False{}: fail(Bytes() & Number, "overlong varint")
+    case True{}: VarintCont{(shift + 7 : U32), (mult << 7n : U32), U32.or(acc, (U32.and(h, 127) * mult : U32))}
+    case False{}: VarintDone{fail(Bytes() & Number, "overlong varint")}
 
 def varint.done(ok: Bool, +shift: U32, mult: U32, acc: U32, +h: U32, tail: Bytes()) -> R(Bytes() & Number):
   match ok:
     case True{}: Done{(tail, varint.finish(U32.or(acc, (h * mult : U32)), U32.is_lt(shift, 28) || (U32.is_eq(shift, 28) && U32.is_le(h, 15))))}
     case False{}: fail(Bytes() & Number, "varint exceeds 64 bits")
 
-@unsafe def varint.step(+shift: U32, mult: U32, acc: U32, +h: U32, tail: Bytes(), more: Bool) -> R(Bytes() & Number):
+def varint.step(+shift: U32, mult: U32, acc: U32, +h: U32, tail: Bytes(), more: Bool) -> VarintState:
   match more:
-    case True{}: varint.cont(U32.is_lt(shift, 63), shift, mult, acc, h, tail)
-    case False{}: varint.done(U32.is_lt(shift, 63) || U32.is_le(h, 1), shift, mult, acc, h, tail)
+    case True{}: varint.cont(U32.is_lt(shift, 63), shift, mult, acc, h)
+    case False{}: VarintDone{varint.done(U32.is_lt(shift, 63) || U32.is_le(h, 1), shift, mult, acc, h, tail)}
 
-@unsafe def varint.go(shift: U32, mult: U32, acc: U32, bs: Bytes()) -> R(Bytes() & Number):
-  match bs:
-    case Nil{}: fail(Bytes() & Number, "truncated varint")
-    case +h <> t: varint.step(shift, mult, acc, h, t, U32.is_ge(h, 128))
+def varint.loop(bs: Bytes(), state: VarintState) -> R(Bytes() & Number):
+  match bs state:
+    case _ VarintDone{res}: res
+    case Nil{} VarintCont{_, _, _}: fail(Bytes() & Number, "truncated varint")
+    case +h <> +t VarintCont{shift, mult, acc}:
+      varint.loop(t, varint.step(shift, mult, acc, h, t, U32.is_ge(h, 128)))
+
+def varint.go(shift: U32, mult: U32, acc: U32, bs: Bytes()) -> R(Bytes() & Number):
+  varint.loop(bs, VarintCont{shift, mult, acc})
 
 def small_int(n: Number) -> R(U32):
   match n:
@@ -178,106 +189,211 @@ def field_id(previous: U32, delta: U32) -> P(U32):
     case 0: bs => field_id_result(varint.go(0, 1, 0, bs))
     case k: P.pure(U32, (previous + k : U32))
 
-@unsafe def fields(depth: U32, previous: U32, acc: List<&2, Field>) -> P(Value):
-  do P<Value>:
-    h : U32 <- byte
-    field(depth, previous, acc, h)
+# A copyable cursor result lets metadata decoders use both fields in do blocks.
+type Step<-A: Data> is Data:
+  Step{rest: Bytes(), value: A}
 
-@unsafe def field(+depth: U32, previous: U32, acc: List<&2, Field>, header: U32) -> P(Value):
-  match header:
-    case 0: P.pure(Value, Struct{acc})
-    case +h:
-      do P<Value>:
-        +id : U32 <- field_id(previous, (h >> 4n : U32))
-        v : Value <- value(depth, U32.and(h, 15))
-        fields(depth, id, Field{id, v} <> acc)
+def step(-A: Data, r: R(Bytes() & A)) -> R(Step<A>):
+  match r:
+    case Fail{err}: Fail{err}
+    case Done{pair}:
+      (bs, x) = pair
+      Done{Step{bs, x}}
 
-@unsafe def sequence(+depth: U32, +kind: U32, n: U32, acc: List<&2, Value>) -> P(Value):
-  match n:
-    case 0: P.pure(Value, Seq{List.reverse(&2, Value, acc)})
-    case positive:
-      do P<Value>:
-        v : Value <- item(depth, kind)
-        sequence(depth, kind, (positive - 1 : U32), v <> acc)
+def rest(-A: Data, x: Step<A>) -> Bytes():
+  Step{b, _} = x
+  b
 
-# Booleans in a struct are encoded in its field header; collections carry a byte.
-def flag_byte(b: U32, rest: Bytes()) -> R(Bytes() & Value):
-  match b:
-    case 1: Done{(rest, Flag{True{}})}
-    case 2: Done{(rest, Flag{False{}})}
-    case _: fail(Bytes() & Value, "invalid compact boolean")
-
-def flag_at(bs: Bytes()) -> R(Bytes() & Value):
-  match bs:
-    case Nil{}: fail(Bytes() & Value, "unexpected end of input")
-    case b <> rest: flag_byte(b, rest)
-
-def flag() -> P(Value):
-  flag_at
-
-@unsafe def item(depth: U32, kind: U32) -> P(Value):
-  match kind:
-    case 1: flag()
-    case 2: flag()
-    case t: value(depth, t)
-
-@unsafe def value(+depth: U32, kind: U32) -> P(Value):
-  do P<Value>:
-    lift(Unit, check(U32.is_ne(depth, 0), "metadata nesting limit exceeded"))
-    value_kind((depth - 1 : U32), kind)
-
-@unsafe def value_kind(depth: U32, kind: U32) -> P(Value):
-  match kind:
-    case 1: P.pure(Value, Flag{True{}})
-    case 2: P.pure(Value, Flag{False{}})
-    case 3:
-      do P<Value>:
-        b : U32 <- byte
-        return Int{Small{b}}
-    case 4: integer()
-    case 5: integer()
-    case 6: integer()
-    case 7:
-      do P<Value>:
-        ignored : Bytes() <- take(8)
-        return Other{}
-    case 8:
-      do P<Value>:
-        n : U32 <- uint()
-        b : Bytes() <- take(n)
-        return Bin{b}
-    case 9: collection(depth)
-    case 10: collection(depth)
-    case 12: fields(depth, 0, Nil{})
-    case _: abort(Value, "unsupported compact metadata type")
-
-
-@unsafe def collection(depth: U32) -> P(Value):
-  do P<Value>:
-    +h : U32 <- byte
-    n : U32 <- size_nibble((h >> 4n : U32))
-    sequence(depth, U32.and(h, 15), n, Nil{})
+def parsed(-A: Data, x: Step<A>) -> A:
+  Step{_, v} = x
+  v
 
 def integer_result(r: R(Bytes() & Number)) -> R(Bytes() & Value):
   match r:
     case Fail{err}: Fail{err}
     case Done{pair}:
-      (rest, n) = pair
-      Done{(rest, Int{zig(n)})}
+      (bs, n) = pair
+      Done{(bs, Int{zig(n)})}
 
 def integer() -> P(Value):
   bs => integer_result(varint.go(0, 1, 0, bs))
 
-@unsafe def lookup(fs: List<&2, Field>, +id: U32) -> Maybe<&2, Value>:
-  match fs:
-    case Nil{}: None{}
-    case Field{k, v} <> rest:
-      lookup.hit(rest, id, v, U32.is_eq(k, id))
+# Booleans in a struct are encoded in its field header; collections carry a byte (1=true, 0=false).
+def flag_byte(b: U32, bs: Bytes()) -> R(Bytes() & Value):
+  match b:
+    case 1: Done{(bs, Flag{True{}})}
+    case 0: Done{(bs, Flag{False{}})}
+    case _: fail(Bytes() & Value, "invalid compact boolean")
 
-@unsafe def lookup.hit(rest: List<&2, Field>, id: U32, v: Value, hit: Bool) -> Maybe<&2, Value>:
-  match hit:
-    case True{}: Some{v}
-    case False{}: lookup(rest, id)
+def flag_at(bs: Bytes()) -> R(Bytes() & Value):
+  match bs:
+    case Nil{}: fail(Bytes() & Value, "unexpected end of input")
+    case b <> more: flag_byte(b, more)
+
+def skip_other(n: U32, bs: Bytes()) -> R(Bytes() & Value):
+  do R<Bytes() & Value>:
+    more : Bytes() <- skip_go(bs, n)
+    return (more, Other{})
+
+def binary_value(bs: Bytes()) -> R(Bytes() & Value):
+  do R<Bytes() & Value>:
+    +n : Step<U32> <- step(U32, uint(bs))
+    +part : Step<Bytes()> <- step(Bytes(), take_go(rest(U32, n), parsed(U32, n), Nil{}))
+    return (rest(Bytes(), part), Bin{parsed(Bytes(), part)})
+
+def byte_int(bs: Bytes()) -> R(Bytes() & Value):
+  match bs:
+    case Nil{}: fail(Bytes() & Value, "unexpected end of input")
+    case b <> more: Done{(more, Int{Small{b}})}
+
+type ColHeader is Data:
+  ColHeader{rest: Bytes(), count: U32, kind: U32}
+
+def col_rest(h: ColHeader) -> Bytes():
+  ColHeader{r, _, _} = h
+  r
+
+def col_count(h: ColHeader) -> U32:
+  ColHeader{_, n, _} = h
+  n
+
+def col_kind(h: ColHeader) -> U32:
+  ColHeader{_, _, k} = h
+  k
+
+def col_header(bs: Bytes()) -> R(ColHeader):
+  match bs:
+    case Nil{}: fail(ColHeader, "unexpected end of input")
+    case +h <> more:
+      do R<ColHeader>:
+        +n : Step<U32> <- step(U32, size_nibble((h >> 4n : U32), more))
+        return ColHeader{rest(U32, n), parsed(U32, n), U32.and(h, 15)}
+
+type MapHeader is Data:
+  MapHeader{rest: Bytes(), count: U32, key_kind: U32, val_kind: U32}
+
+def map_rest(h: MapHeader) -> Bytes():
+  MapHeader{r, _, _, _} = h
+  r
+
+def map_count(h: MapHeader) -> U32:
+  MapHeader{_, n, _, _} = h
+  n
+
+def map_key(h: MapHeader) -> U32:
+  MapHeader{_, _, k, _} = h
+  k
+
+def map_val(h: MapHeader) -> U32:
+  MapHeader{_, _, _, v} = h
+  v
+
+def map_kv(n: U32, bs: Bytes()) -> R(MapHeader):
+  match n:
+    case 0: Done{MapHeader{bs, 0, 0, 0}}
+    case count:
+      match bs:
+        case Nil{}: fail(MapHeader, "unexpected end of input")
+        case +kv <> more: Done{MapHeader{more, count, (kv >> 4n : U32), U32.and(kv, 15)}}
+
+def map_header(bs: Bytes()) -> R(MapHeader):
+  do R<MapHeader>:
+    +n : Step<U32> <- step(U32, uint(bs))
+    map_kv(parsed(U32, n), rest(U32, n))
+
+type ValueKind is Data:
+  KScalar{kind: U32}
+  KList{}
+  KMap{}
+  KStruct{}
+
+def classify_kind(kind: U32) -> ValueKind:
+  match kind:
+    case 9: KList{}
+    case 10: KList{}
+    case 11: KMap{}
+    case 12: KStruct{}
+    case other: KScalar{other}
+
+def scalar_value(kind: U32, bs: Bytes()) -> R(Bytes() & Value):
+  match kind:
+    case 1: Done{(bs, Flag{True{}})}
+    case 2: Done{(bs, Flag{False{}})}
+    case 3: byte_int(bs)
+    case 4: integer(bs)
+    case 5: integer(bs)
+    case 6: integer(bs)
+    case 7: skip_other(8, bs)
+    case 8: binary_value(bs)
+    case 13: skip_other(16, bs)
+    case _: fail(Bytes() & Value, "unsupported compact metadata type")
+
+def item_mode(+kind: U32) -> Mode:
+  ReadItem{U32.is_eq(kind, 1) || U32.is_eq(kind, 2), classify_kind(kind)}
+
+type Mode is Data:
+  ReadFields{previous: U32, acc: List<&2, Field>}
+  ReadSeq{kind: U32, acc: List<&2, Value>}
+  ReadMap{key_kind: U32, val_kind: U32}
+  ReadValue{vk: ValueKind}
+  ReadItem{is_bool: Bool, vk: ValueKind}
+
+def decode_thrift(+depth: Nat, limit: Nat, +max_limit: U32, mode: Mode, bs: Bytes()) -> R(Bytes() & Value):
+  match depth:
+    case 0n: fail(Bytes() & Value, "metadata nesting limit exceeded")
+    case 1n+ +d:
+      match limit mode:
+        case 0n ReadItem{True{}, _}: flag_at(bs)
+        case 0n ReadItem{False{}, vk}: decode_thrift(d, 0n, max_limit, ReadValue{vk}, bs)
+        case 0n ReadValue{KScalar{k}}: scalar_value(k, bs)
+        case 0n ReadValue{KList{}}:
+          do R<Bytes() & Value>:
+            +hdr : ColHeader <- col_header(bs)
+            decode_thrift(d, U32.to_nat(col_count(hdr)), max_limit, ReadSeq{col_kind(hdr), Nil{}}, col_rest(hdr))
+        case 0n ReadValue{KMap{}}:
+          do R<Bytes() & Value>:
+            +hdr : MapHeader <- map_header(bs)
+            decode_thrift(d, U32.to_nat(map_count(hdr)), max_limit, ReadMap{map_key(hdr), map_val(hdr)}, map_rest(hdr))
+        case 0n ReadValue{KStruct{}}:
+          decode_thrift(d, 1n+U32.to_nat(max_limit), max_limit, ReadFields{0, Nil{}}, bs)
+        case 0n ReadFields{_, _}: fail(Bytes() & Value, "metadata struct field limit exceeded")
+        case 1n+c ReadFields{previous, acc}:
+          match bs:
+            case Nil{}: fail(Bytes() & Value, "unexpected end of input")
+            case 0 <> more: Done{(more, Struct{acc})}
+            case +h <> more:
+              do R<Bytes() & Value>:
+                +id_step : Step<U32> <- step(U32, field_id(previous, (h >> 4n : U32), more))
+                +val_step : Step<Value> <- step(Value, decode_thrift(d, 0n, max_limit, ReadValue{classify_kind(U32.and(h, 15))}, rest(U32, id_step)))
+                decode_thrift(depth, c, max_limit, ReadFields{parsed(U32, id_step), Field{parsed(U32, id_step), parsed(Value, val_step)} <> acc}, rest(Value, val_step))
+        case 0n ReadSeq{_, acc}: Done{(bs, Seq{List.reverse(&2, Value, acc)})}
+        case 1n+c ReadSeq{+kind, acc}:
+          do R<Bytes() & Value>:
+            +item_step : Step<Value> <- step(Value, decode_thrift(d, 0n, max_limit, item_mode(kind), bs))
+            decode_thrift(depth, c, max_limit, ReadSeq{kind, parsed(Value, item_step) <> acc}, rest(Value, item_step))
+        case 0n ReadMap{_, _}: Done{(bs, Other{})}
+        case 1n+c ReadMap{+kt, +vt}:
+          do R<Bytes() & Value>:
+            +k_step : Step<Value> <- step(Value, decode_thrift(d, 0n, max_limit, item_mode(kt), bs))
+            +v_step : Step<Value> <- step(Value, decode_thrift(d, 0n, max_limit, item_mode(vt), rest(Value, k_step)))
+            decode_thrift(depth, c, max_limit, ReadMap{kt, vt}, rest(Value, v_step))
+        case _ _: fail(Bytes() & Value, "invalid metadata parser state")
+
+def fields_bounded(depth: U32, +limit: U32, previous: U32, acc: List<&2, Field>) -> P(Value):
+  bs => decode_thrift(1n+U32.to_nat((depth * 3 : U32)), 1n+U32.to_nat(limit), limit, ReadFields{previous, acc}, bs)
+
+def fields(depth: U32, previous: U32, acc: List<&2, Field>) -> P(Value):
+  +bs => fields_bounded(depth, count(U32, bs), previous, acc, bs)
+
+def lookup_go(fs: List<&2, Field>, +id: U32, found: Maybe<&2, Value>) -> Maybe<&2, Value>:
+  match fs found:
+    case _ Some{v}: Some{v}
+    case Nil{} None{}: None{}
+    case Field{k, v} <> more None{}:
+      lookup_go(more, id, Bool.pick(Maybe<&2, Value>, U32.is_eq(k, id), Some{v}, None{}))
+
+def lookup(fs: List<&2, Field>, id: U32) -> Maybe<&2, Value>:
+  lookup_go(fs, id, None{})
 
 def as_fields(v: Value) -> R(List<&2, Field>):
   match v:
@@ -323,22 +439,3 @@ def opt_num(fs: List<&2, Field>, id: U32, fallback: U32) -> R(U32):
 
 def no_field(fs: List<&2, Field>, id: U32) -> Bool:
   Maybe.is_none(&2, Value, lookup(fs, id))
-
-# A copyable cursor result lets metadata decoders use both fields in do blocks.
-type Step<-A: Data> is Data:
-  Step{rest: Bytes(), value: A}
-
-def step(-A: Data, r: R(Bytes() & A)) -> R(Step<A>):
-  match r:
-    case Fail{err}: Fail{err}
-    case Done{pair}:
-      (bs, x) = pair
-      Done{Step{bs, x}}
-
-def rest(-A: Data, x: Step<A>) -> Bytes():
-  Step{b, _} = x
-  b
-
-def parsed(-A: Data, x: Step<A>) -> A:
-  Step{_, v} = x
-  v

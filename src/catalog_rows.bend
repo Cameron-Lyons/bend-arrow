@@ -5,11 +5,8 @@ import ./sql_eval.bend as E
 import ./sql_where.bend as W
 import ./table.bend as T
 
-def int32(+kind: String) -> Bool:
-  String.eq(kind, "INT") || String.eq(kind, "INTEGER")
-
 def compatible_type(+target: String, +source: String) -> Bool:
-  String.eq(source, "NULL") || String.eq(target, source) || (int32(source) && (int32(target) || String.eq(target, "BIGINT")))
+  String.eq(source, "NULL") || String.eq(target, source) || P.signed_widens(source, target)
 
 type Operation is Data:
   Delete{}
@@ -88,34 +85,26 @@ def Row() -> Data:
   List<&2, T.Cell>
 
 # All right-hand sides read from the row as it was before the update.
-@unsafe def replace_cell(r: L.Checked(T.Cell), tail: Assignments, xs: Row, original: Row, acc: Row) -> L.Checked(Row):
-  match r:
-    case Fail{err}: Fail{err}
-    case Done{x}: replace_go(tail, xs, original, x <> acc)
+def replace_step(slot: Maybe<&2, E.Bound>, x: T.Cell, original: Row, acc: Row) -> L.Checked(Row):
+  match slot:
+    case None{}: Done{x <> acc}
+    case Some{bound}:
+      do L.Checked<Row>:
+        v : T.Cell <- E.cell(bound, original)
+        return v <> acc
 
-@unsafe def replace_step(row: Row, slot: Maybe<&2, E.Bound>, tail: Assignments, +original: Row, acc: Row) -> L.Checked(Row):
-  match row:
-    case Nil{}: L.error(Row, "row is shorter than its schema")
-    case x <> xs:
-      match slot:
-        case None{}: replace_go(tail, xs, original, x <> acc)
-        case Some{bound}: replace_cell(E.cell(bound, original), tail, xs, original, acc)
-
-@unsafe def replace_go(plan: Assignments, row: Row, original: Row, acc: Row) -> L.Checked(Row):
-  match plan:
-    case Nil{}: Done{List.reverse.go(&2, T.Cell, acc, row)}
-    case slot <> tail: replace_step(row, slot, tail, original, acc)
+def replace_go(plan: Assignments, row: Row, +original: Row, state: L.Checked(Row)) -> L.Checked(Row):
+  match plan row state:
+    case _ _ Fail{err}: Fail{err}
+    case Nil{} rest Done{acc}: Done{List.reverse.go(&2, T.Cell, acc, rest)}
+    case _ Nil{} Done{_}: L.error(Row, "row is shorter than its schema")
+    case slot <> tail x <> xs Done{acc}: replace_go(tail, xs, original, replace_step(slot, x, original, acc))
 
 def replace(plan: Assignments, row: Row, original: Row) -> L.Checked(Row):
-  replace_go(plan, row, original, Nil{})
+  replace_go(plan, row, original, Done{Nil{}})
 
 type ResultRows is Data:
   ResultRows{rows: T.Rows, changed: Bool}
-
-@unsafe def edit_next(next: L.Checked(T.Rows), tail: T.Rows, pred: W.Predicate, plan: Maybe<&2, Assignments>, dirty: Bool) -> L.Checked(ResultRows):
-  match next:
-    case Fail{err}: Fail{err}
-    case Done{rows}: edit(tail, pred, plan, rows, dirty)
 
 def prepend_row(r: L.Checked(Row), acc: T.Rows) -> L.Checked(T.Rows):
   match r:
@@ -128,23 +117,28 @@ def select_row(hit: Bool, plan: Maybe<&2, Assignments>, +row: Row, acc: T.Rows) 
     case True{}:
       match plan:
         case None{}: Done{acc}
-        case Some{values}: prepend_row(replace_go(values, row, row, Nil{}), acc)
+        case Some{values}: prepend_row(replace_go(values, row, row, Done{Nil{}}), acc)
 
-@unsafe def edit_tested(tested: L.Checked(Bool), row: Row, tail: T.Rows, pred: W.Predicate, +plan: Maybe<&2, Assignments>, acc: T.Rows, dirty: Bool) -> L.Checked(ResultRows):
+def edit_step(tested: L.Checked(Bool), row: Row, plan: Maybe<&2, Assignments>, acc: T.Rows, dirty: Bool) -> L.Checked(ResultRows):
   match tested:
     case Fail{err}: Fail{err}
-    case Done{+hit}: edit_next(select_row(hit, plan, row, acc), tail, pred, plan, dirty || hit)
+    case Done{+hit}:
+      do L.Checked<ResultRows>:
+        rows : T.Rows <- select_row(hit, plan, row, acc)
+        return ResultRows{rows, dirty || hit}
 
-@unsafe def edit(rows: T.Rows, +pred: W.Predicate, plan: Maybe<&2, Assignments>, acc: T.Rows, dirty: Bool) -> L.Checked(ResultRows):
-  match rows:
-    case Nil{}: Done{ResultRows{List.reverse(&2, Row, acc), dirty}}
-    case +row <> tail: edit_tested(W.test(pred, row), row, tail, pred, plan, acc, dirty)
+def edit_go(rows: T.Rows, +pred: W.Predicate, +plan: Maybe<&2, Assignments>, state: L.Checked(ResultRows)) -> L.Checked(ResultRows):
+  match rows state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{ResultRows{acc, dirty}}: Done{ResultRows{List.reverse(&2, Row, acc), dirty}}
+    case +row <> tail Done{ResultRows{acc, dirty}}:
+      edit_go(tail, pred, plan, edit_step(W.test(pred, row), row, plan, acc, dirty))
 
 def edit_matching(pred: W.Predicate, plan: Maybe<&2, Assignments>, rows: T.Rows) -> L.Checked(ResultRows):
   match pred plan:
     case W.Always{False{}} _: Done{ResultRows{rows, False{}}}
     case W.Always{True{}} None{}: Done{ResultRows{Nil{}, Bool.not(List.is_empty(&2, Row, rows))}}
-    case p values: edit(rows, p, values, Nil{}, False{})
+    case p values: edit_go(rows, p, values, Done{ResultRows{Nil{}, False{}}})
 
 def apply(op: Operation, condition: Maybe<&2, L.Tokens>, +cols: List<&2, T.Column>, rows: T.Rows) -> L.Checked(ResultRows):
   do L.Checked<ResultRows>:

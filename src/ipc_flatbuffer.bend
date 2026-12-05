@@ -22,30 +22,26 @@ def check(ok: Bool, why: String) -> R(Unit):
     case True{}: Done{Unit{}}
     case False{}: fail(Unit, why)
 
-@unsafe def drop_go(n: U32, bs: Bytes) -> R(Bytes):
-  match n:
-    case 0: Done{bs}
-    case k:
-      match bs:
-        case _ <> rest: drop_go((k - 1 : U32), rest)
-        case Nil{}: fail(Bytes, "offset outside buffer")
+def drop_go(bs: Bytes, n: U32) -> R(Bytes):
+  match bs n:
+    case rest 0: Done{rest}
+    case _ <> rest k: drop_go(rest, (k - 1 : U32))
+    case Nil{} _: fail(Bytes, "offset outside buffer")
 
 def drop(bs: Bytes, n: U32) -> R(Bytes):
-  drop_go(n, bs)
+  drop_go(bs, n)
 
 type Span is Data:
   Split{head: Bytes, tail: Bytes}
 
-@unsafe def split.go(n: U32, bs: Bytes, rev: Bytes) -> R(Span):
-  match n:
-    case 0: Done{Split{List.reverse(&2, U32, rev), bs}}
-    case k:
-      match bs:
-        case h <> t: split.go((k - 1 : U32), t, h <> rev)
-        case Nil{}: fail(Span, "truncated buffer")
+def split.go(bs: Bytes, n: U32, rev: Bytes) -> R(Span):
+  match bs n:
+    case rest 0: Done{Split{List.reverse(&2, U32, rev), rest}}
+    case h <> t k: split.go(t, (k - 1 : U32), h <> rev)
+    case Nil{} _: fail(Span, "truncated buffer")
 
 def split(bs: Bytes, n: U32) -> R(Span):
-  split.go(n, bs, Nil{})
+  split.go(bs, n, Nil{})
 
 def head(s: Span) -> Bytes:
   Split{bs, _} = s

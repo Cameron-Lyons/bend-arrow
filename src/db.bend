@@ -8,8 +8,9 @@ import ./store.bend as Store
 import ./file_bytes.bend as F
 import ./parquet_read.bend as Parquet
 
-# This module keeps the original connection API. Each connection owns one
-# channel slot holding its current catalog and optional transaction snapshot.
+# Connection API for in-memory and append-only file-backed Bend databases.
+# Each connection owns one channel slot holding its current catalog and
+# optional transaction snapshot.
 def Table() -> Data:
   T.Table
 
@@ -47,9 +48,26 @@ def open_snapshot(path: String, r: F.Outcome(Store.Snapshot)) -> IO(F.Outcome(Co
     case Done{Store.Snapshot{rev, entries}}:
       start(Session{Some{path}, rev, C.Catalog{entries, Nil{}}, None{}})
 
+def open_readonly_result(+path: String, original: U32 & String, opened: F.Outcome(File)) -> IO(F.Outcome(Connection)):
+  match opened:
+    case Fail{_}: IO.pure(F.Outcome(Connection), Fail{original})
+    case Done{f}:
+      do IO<F.Outcome(Connection)>:
+        File.close(f)
+        r : F.Outcome(Store.Snapshot) <- Store.load(path)
+        open_snapshot(path, r)
+
+def open_fallback(readonly_err: Bool, +path: String, err: U32 & String) -> IO(F.Outcome(Connection)):
+  match readonly_err:
+    case False{}: IO.pure(F.Outcome(Connection), Fail{err})
+    case True{}:
+      do IO<F.Outcome(Connection)>:
+        f : F.Outcome(File) <- File.open(path, "r")
+        open_readonly_result(path, err, f)
+
 def open_path(+path: String, opened: F.Outcome(File)) -> IO(F.Outcome(Connection)):
   match opened:
-    case Fail{err}: IO.pure(F.Outcome(Connection), Fail{err})
+    case Fail{Tuple{+code, msg}}: open_fallback(U32.is_eq(code, 13) || U32.is_eq(code, 30), path, (code, msg))
     case Done{f}:
       do IO<F.Outcome(Connection)>:
         File.close(f)
@@ -106,14 +124,24 @@ def query_ready(tokens: F.Outcome(Lexer.Tokens), r: F.Outcome(Session)) -> IO(F.
     case Done{+ts} Done{Session{_, _, catalog, _}}:
       from_source(SQL.select_path(ts), ts, C.visible(catalog))
 
+def query_refreshed(slot: Chan(Session), sql: String, fallback: Session, result: F.Outcome(Session)) -> IO(F.Outcome(T.Table)):
+  match result:
+    case Fail{err}:
+      do IO<F.Outcome(T.Table)>:
+        _ : Result<&1, &1, Session, Unit> <- Chan.send(Session, slot, fallback)
+        query_ready(Lexer.tokenize(sql), Fail{err})
+    case Done{+updated}:
+      do IO<F.Outcome(T.Table)>:
+        _ : Result<&1, &1, Session, Unit> <- Chan.send(Session, slot, updated)
+        query_ready(Lexer.tokenize(sql), Done{updated})
+
 def query_slot(slot: Chan(Session), sql: String, received: Maybe<&1, Session>) -> IO(F.Outcome(T.Table)):
   match received:
     case None{}: IO.pure(F.Outcome(T.Table), closed(T.Table))
     case Some{+s}:
       do IO<F.Outcome(T.Table)>:
         result : F.Outcome(Session) <- refresh(s)
-        _ : Result<&1, &1, Session, Unit> <- Chan.send(Session, slot, s)
-        query_ready(Lexer.tokenize(sql), result)
+        query_refreshed(slot, sql, s, result)
 
 def query(db: Connection, sql: String) -> IO(F.Outcome(T.Table)):
   Connection{+slot} = db

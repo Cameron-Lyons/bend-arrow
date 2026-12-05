@@ -31,25 +31,23 @@ def history(out: Output, +end: U32, recent: Bool) -> W.R(W.Bytes):
       index = ((size >> 6n) - ((end + skip) >> 6n) : U32)
       from_checkpoint(Index.seek(W.Bytes, checkpoints, index), skip)
 
-@unsafe def window(n: U32, bs: W.Bytes, acc: W.Bytes) -> W.R(W.Bytes):
-  match n:
-    case 0: Done{acc}
-    case k:
-      match bs:
-        case h <> t: window((k - 1 : U32), t, h <> acc)
-        case Nil{}: W.fail(W.Bytes, "truncated Snappy copy source")
+def window(bs: W.Bytes, n: U32, acc: W.Bytes) -> W.R(W.Bytes):
+  match bs n:
+    case _ 0: Done{acc}
+    case h <> t k: window(t, (k - 1 : U32), h <> acc)
+    case Nil{} _: W.fail(W.Bytes, "truncated Snappy copy source")
 
 # An overlapping copy repeats the original source bytes. A Snappy command
 # emits at most 64 bytes, so its forward-ordered window is small.
-@unsafe def replay(n: U32, bytes: W.Bytes, +cycle: W.Bytes, out: Output) -> W.R(Output):
+def replay(n: Nat, bytes: W.Bytes, +cycle: W.Bytes, out: Output) -> W.R(Output):
   match n:
-    case 0: Done{out}
-    case k:
+    case 0n: Done{out}
+    case 1n+k:
       match bytes:
-        case h <> t: replay((k - 1 : U32), t, cycle, emit(h, out))
+        case h <> t: replay(k, t, cycle, emit(h, out))
         case Nil{}:
           match cycle:
-            case +h <> +t: replay((k - 1 : U32), t, h <> t, emit(h, out))
+            case +h <> +t: replay(k, t, h <> t, emit(h, out))
             case Nil{}: W.fail(Output, "empty Snappy copy source")
 
 def copy(+n: U32, +offset: U32, +out: Output) -> W.R(Output):
@@ -58,20 +56,18 @@ def copy(+n: U32, +offset: U32, +out: Output) -> W.R(Output):
   +end = (size - offset + span : U32)
   do W.R<Output>:
     source : W.Bytes <- history(out, end, U32.is_lt((size - end : U32), 64))
-    +bytes : W.Bytes <- window(span, source, Nil{})
-    replay(n, bytes, bytes, out)
+    +bytes : W.Bytes <- window(source, span, Nil{})
+    replay(U32.to_nat(n), bytes, bytes, out)
 
-@unsafe def emit_literals(n: U32, bs: W.Bytes, out: Output) -> W.R(W.Bytes & Output):
-  match n:
-    case 0: Done{(bs, out)}
-    case k:
-      match bs:
-        case Nil{}: W.fail(W.Bytes & Output, "truncated byte span")
-        case h <> t: emit_literals((k - 1 : U32), t, emit(h, out))
+def emit_literals_go(bs: W.Bytes, n: U32, out: Output) -> W.R(W.Bytes & Output):
+  match bs n:
+    case rest 0: Done{(rest, out)}
+    case h <> t k: emit_literals_go(t, (k - 1 : U32), emit(h, out))
+    case Nil{} _: W.fail(W.Bytes & Output, "truncated byte span")
 
 def emit_literals_checked(ok: Bool, n: U32, bs: W.Bytes, out: Output) -> W.R(W.Bytes & Output):
   match ok:
-    case True{}: emit_literals(n, bs, out)
+    case True{}: emit_literals_go(bs, n, out)
     case False{}: W.fail(W.Bytes & Output, "Snappy literal exceeds declared output")
 
 def literal_ext_ok(ok: Bool, n: U32, left: U32, rest: W.Bytes, out: Output) -> W.R(W.Bytes & Output):
@@ -135,29 +131,21 @@ def command(kind: U32, +tag: U32, left: U32, out: Output, bs: W.Bytes) -> W.R(W.
     case 2: copy_2(tag, left, out, bs)
     case _: copy_4(tag, left, out, bs)
 
-@unsafe def commands_next(r: W.R(W.Bytes & Output), size: U32) -> W.R(W.Bytes):
-  match r:
-    case Fail{err}: Fail{err}
-    case Done{pair}:
-      (rest, next_out) = pair
-      commands(rest, size, next_out)
-
 def finish_block(ok: Bool, rev: W.Bytes) -> W.R(W.Bytes):
   match ok:
     case True{}: Done{List.reverse(&2, U32, rev)}
     case False{}: W.fail(W.Bytes, "truncated Snappy block")
 
-@unsafe def commands(bs: W.Bytes, +size: U32, out: Output) -> W.R(W.Bytes):
-  match bs:
-    case Nil{}:
-      Out{n, _, rev} = out
-      finish_block(U32.is_eq(n, size), rev)
-    case +tag <> tail:
-      Out{+n, checkpoints, rev} = out
-      commands_next(command((tag .&. 3 : U32), tag, (size - n : U32), Out{n, checkpoints, rev}, tail), size)
+def commands(fuel: Nat, +size: U32, state: W.R(W.Bytes & Output)) -> W.R(W.Bytes):
+  match fuel state:
+    case _ Fail{err}: Fail{err}
+    case _ Done{Tuple{Nil{}, Out{n, _, rev}}}: finish_block(U32.is_eq(n, size), rev)
+    case 0n Done{_}: W.fail(W.Bytes, "Snappy block exceeds declared output")
+    case 1n+k Done{Tuple{+tag <> tail, Out{+n, checkpoints, rev}}}:
+      commands(k, size, command((tag .&. 3 : U32), tag, (size - n : U32), Out{n, checkpoints, rev}, tail))
 
 def decode(+expected: U32, bytes: W.Bytes) -> W.R(W.Bytes):
   do W.R<W.Bytes>:
     +step : W.Step<U32> <- W.step(U32, W.uint(bytes))
     W.check(U32.is_eq(expected, W.parsed(U32, step)), "Snappy length differs from page size")
-    commands(W.rest(U32, step), expected, Out{0, Nil{}, Nil{}})
+    commands(U32.to_nat(expected), expected, Done{(W.rest(U32, step), Out{0, Nil{}, Nil{}})})

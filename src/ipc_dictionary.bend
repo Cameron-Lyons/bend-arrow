@@ -69,21 +69,27 @@ def extend(cells: List<&2, T.Cell>, v: Values) -> Values:
   Values{n, entries} = v
   extend_go(cells, n, entries)
 
-def found(v: Maybe<&2, T.Cell>) -> F.R(T.Cell):
-  match v:
-    case Some{v}: Done{v}
-    case None{}: F.fail(T.Cell, "dictionary index out of bounds")
+def found(nullable: Bool, v: Maybe<&2, T.Cell>) -> F.R(T.Cell):
+  match nullable v:
+    case False{} Some{T.Null{}}: F.fail(T.Cell, "null in a required field")
+    case _ Some{x}: Done{x}
+    case _ None{}: F.fail(T.Cell, "dictionary index out of bounds")
 
-def index_value(in_range: Bool, index: U32, n: U32, entries: Index.Index(T.Cell)) -> F.R(T.Cell):
+def index_value(in_range: Bool, nullable: Bool, index: U32, n: U32, entries: Index.Index(T.Cell)) -> F.R(T.Cell):
   match in_range:
-    case True{}: found(Index.seek(T.Cell, entries, (n - 1 - index : U32)))
+    case True{}: found(nullable, Index.seek(T.Cell, entries, (n - 1 - index : U32)))
     case False{}: F.fail(T.Cell, "dictionary index out of bounds")
 
-def decoded_present(c: T.Cell, +n: U32, entries: Index.Index(T.Cell)) -> F.R(T.Cell):
+def null_cell(nullable: Bool) -> F.R(T.Cell):
+  match nullable:
+    case True{}: Done{T.Null{}}
+    case False{}: F.fail(T.Cell, "null in a required field")
+
+def decoded_present(c: T.Cell, nullable: Bool, +n: U32, entries: Index.Index(T.Cell)) -> F.R(T.Cell):
   match c:
-    case T.Null{}: Done{T.Null{}}
-    case T.Signed{hi, +low}: index_value(U32.is_zero(hi) && U32.is_lt(low, n), low, n, entries)
-    case T.Unsigned{hi, +low}: index_value(U32.is_zero(hi) && U32.is_lt(low, n), low, n, entries)
+    case T.Null{}: null_cell(nullable)
+    case T.Signed{hi, +low}: index_value(U32.is_zero(hi) && U32.is_lt(low, n), nullable, low, n, entries)
+    case T.Unsigned{hi, +low}: index_value(U32.is_zero(hi) && U32.is_lt(low, n), nullable, low, n, entries)
     case _: F.fail(T.Cell, "dictionary index out of bounds")
 
 def prepend_cell(cell: F.R(T.Cell), acc: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
@@ -91,23 +97,24 @@ def prepend_cell(cell: F.R(T.Cell), acc: List<&2, T.Cell>) -> F.R(List<&2, T.Cel
     case Fail{err}: Fail{err}
     case Done{v}: Done{v <> acc}
 
-def unpack_present(cells: List<&2, T.Cell>, +n: U32, +entries: Index.Index(T.Cell), state: F.R(List<&2, T.Cell>)) -> F.R(List<&2, T.Cell>):
+def unpack_present(cells: List<&2, T.Cell>, +nullable: Bool, +n: U32, +entries: Index.Index(T.Cell), state: F.R(List<&2, T.Cell>)) -> F.R(List<&2, T.Cell>):
   match cells state:
     case _ Fail{err}: Fail{err}
     case Nil{} Done{acc}: Done{List.reverse(&2, T.Cell, acc)}
-    case h <> t Done{acc}: unpack_present(t, n, entries, prepend_cell(decoded_present(h, n, entries), acc))
+    case h <> t Done{acc}: unpack_present(t, nullable, n, entries, prepend_cell(decoded_present(h, nullable, n, entries), acc))
 
-def unpack_missing(cells: List<&2, T.Cell>, acc: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
-  match cells:
-    case Nil{}: Done{acc}
-    case T.Null{} <> t: unpack_missing(t, T.Null{} <> acc)
-    case _ <> _: F.fail(List<&2, T.Cell>, "dictionary key precedes its dictionary")
+def unpack_missing(cells: List<&2, T.Cell>, +nullable: Bool, acc: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
+  match cells nullable:
+    case Nil{} _: Done{acc}
+    case T.Null{} <> t True{}: unpack_missing(t, True{}, T.Null{} <> acc)
+    case T.Null{} <> _ False{}: F.fail(List<&2, T.Cell>, "null in a required field")
+    case _ <> _ _: F.fail(List<&2, T.Cell>, "dictionary key precedes its dictionary")
 
-def expand_values(values: Maybe<&2, Values>, cells: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
+def expand_values(values: Maybe<&2, Values>, nullable: Bool, cells: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
   match values:
-    case None{}: unpack_missing(cells, Nil{})
-    case Some{Values{n, es}}: unpack_present(cells, n, es, Done{Nil{}})
+    case None{}: unpack_missing(cells, nullable, Nil{})
+    case Some{Values{n, es}}: unpack_present(cells, nullable, n, es, Done{Nil{}})
 
-def expand(d: Dictionary, cells: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
+def expand(d: Dictionary, nullable: Bool, cells: List<&2, T.Cell>) -> F.R(List<&2, T.Cell>):
   Dictionary{_, values} = d
-  expand_values(values, cells)
+  expand_values(values, nullable, cells)

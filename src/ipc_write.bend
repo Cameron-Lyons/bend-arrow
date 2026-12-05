@@ -15,6 +15,11 @@ def R.pure(-A: Type, value: A) -> R(A):
 def R.bind(-A: Type, -B: Type, r: R(A), f: A -> R(B)) -> R(B):
   Result.bind(&1, &1, U32 & String, A, B, r, f)
 
+def within_limit(ok: Bool) -> R(Unit):
+  match ok:
+    case True{}: Done{Unit{}}
+    case False{}: Fail{(75, "Arrow IPC writer supports streams smaller than 2 GiB")}
+
 def push_rev(xs: Bytes, acc: Bytes) -> Bytes:
   List.reverse.go(&2, U32, xs, acc)
 
@@ -81,14 +86,30 @@ def field_refs_go(blobs: List<&2, Bytes>, +offset: U32, acc: Bytes) -> Bytes:
     case blob <> tail:
       field_refs_go(tail, ((offset - 4 : U32) + L.length(U32, blob) : U32), L.push_u32((offset + 12 : U32), acc))
 
-def frame(+meta: Bytes, body: Bytes) -> Bytes:
-  +m = L.padded(meta, 8)
-  chunks([[255,255,255,255], L.u32(L.length(U32, m)), m, body])
+type Sized is Data:
+  Sized{bytes: Bytes, size: U32}
 
-def schema(+blobs: List<&2, Bytes>) -> Bytes:
+def sized_bytes(s: Sized) -> Bytes:
+  Sized{bs, _} = s
+  bs
+
+def sized_size(s: Sized) -> U32:
+  Sized{_, n} = s
+  n
+
+def frame_checked(+meta: Bytes, body: Bytes, +body_size: U32) -> R(Sized):
+  +m = L.padded(meta, 8)
+  +m_len = L.length(U32, m)
+  do R<Sized>:
+    within_limit(U32.is_le(m_len, 2147483639) && U32.is_le(body_size, (2147483639 - m_len : U32)))
+    return Sized{chunks([[255,255,255,255], L.u32(m_len), m, body]), (8 + m_len + body_size : U32)}
+
+def schema_checked(+blobs: List<&2, Bytes>) -> R(Sized):
   +n = L.length(Bytes, blobs)
-  frame(chunks([message(1, 24, 0), [8,0,8,0,0,0,4,0], L.u32(8), L.u32(4),
-    L.u32(n), field_refs_go(blobs, (4 * n : U32), Nil{}), chunks(blobs)]), Nil{})
+  do R<Sized>:
+    within_limit(U32.is_le(n, 536870911))
+    frame_checked(chunks([message(1, 24, 0), [8,0,8,0,0,0,4,0], L.u32(8), L.u32(4),
+      L.u32(n), field_refs_go(blobs, (4 * n : U32), Nil{}), chunks(blobs)]), Nil{}, 0)
 
 def bools_go(xs: List<&2, T.Cell>, +mask: U32, +word: U32, acc: Bytes) -> R(Bytes):
   match xs:
@@ -126,8 +147,10 @@ type VarAcc is Data:
   VarAcc{offsets: Bytes, data: Bytes, off: U32}
 
 def var_step_counted(pair: Bytes & U32, offsets: Bytes, +off: U32) -> R(VarAcc):
-  (next_data, len) = pair
-  Done{VarAcc{L.push_u32(off, offsets), next_data, (off + len : U32)}}
+  (next_data, +len) = pair
+  do R<VarAcc>:
+    within_limit(U32.is_le(len, (2147483647 - off : U32)))
+    return VarAcc{L.push_u32(off, offsets), next_data, (off + len : U32)}
 
 def var_step(v: R(Bytes), st: VarAcc) -> R(VarAcc):
   match v:
@@ -266,33 +289,44 @@ def push_pad_zeros(n: U32, acc: Bytes) -> Bytes:
 type BodyAcc is Data:
   BodyAcc{body_rev: Bytes, desc_rev: Bytes, off: U32, count: U32}
 
-def body_step_counted(pair: Bytes & U32, desc_rev: Bytes, +off: U32, count: U32) -> BodyAcc:
+def body_step_counted(pair: Bytes & U32, desc_rev: Bytes, +off: U32, count: U32) -> R(BodyAcc):
   (next_body, +len) = pair
   +pad = L.pad_size(len, 8)
-  next_desc = L.push_u64(len, L.push_u64(off, desc_rev))
-  BodyAcc{push_pad_zeros(pad, next_body), next_desc, ((off + len : U32) + pad : U32), U32.inc(count)}
+  +rem = (2147483647 - off : U32)
+  do R<BodyAcc>:
+    within_limit(U32.is_le(len, rem) && U32.is_le(pad, (rem - len : U32)))
+    next_desc : Bytes = L.push_u64(len, L.push_u64(off, desc_rev))
+    return BodyAcc{push_pad_zeros(pad, next_body), next_desc, ((off + len : U32) + pad : U32), U32.inc(count)}
 
 # Build padded record body and buffer descriptors in a single pass over buffers.
-def assemble_body(bufs: List<&2, Bytes>, st: BodyAcc) -> BodyParts:
-  match bufs:
-    case Nil{}:
-      BodyAcc{body_rev, desc_rev, off, count} = st
-      BodyParts{List.reverse(&2, U32, body_rev), List.reverse(&2, U32, desc_rev), off, count}
-    case b <> t:
-      BodyAcc{body_rev, desc_rev, off, count} = st
+def assemble_body(bufs: List<&2, Bytes>, state: R(BodyAcc)) -> R(BodyParts):
+  match bufs state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{BodyAcc{body_rev, desc_rev, off, count}}:
+      Done{BodyParts{List.reverse(&2, U32, body_rev), List.reverse(&2, U32, desc_rev), off, count}}
+    case b <> t Done{BodyAcc{body_rev, desc_rev, off, count}}:
       assemble_body(t, body_step_counted(push_bytes_counted(b, body_rev, 0), desc_rev, off, count))
 
-def record_parts(nodes: List<&2, U32>, +n: U32, +nrows: U32, parts: BodyParts) -> Bytes:
-  BodyParts{body, descs, body_size, buf_count} = parts
-  # The vectors of 16-byte structs begin on an eight-byte boundary after their counts.
-  meta = chunks([message(3, 32, body_size), [10,0,24,0,8,0,16,0,20,0,0,0,0,0,0,0],
-    L.u32(16), L.u32(0), L.u64(nrows), L.u32(12), L.u32((16 + (16 * n : U32) : U32)),
-    L.u32(0), L.u32(n), field_nodes_go(nodes, nrows, Nil{}), L.u32(0), L.u32(buf_count), descs])
-  frame(meta, body)
+def record_parts(nodes: List<&2, U32>, +n: U32, +nrows: U32, parts: BodyParts) -> R(Sized):
+  BodyParts{body, descs, +body_size, buf_count} = parts
+  do R<Sized>:
+    within_limit(U32.is_le(n, 134217726) && U32.is_le(nrows, 2147483647))
+    # The vectors of 16-byte structs begin on an eight-byte boundary after their counts.
+    meta : Bytes = chunks([message(3, 32, body_size), [10,0,24,0,8,0,16,0,20,0,0,0,0,0,0,0],
+      L.u32(16), L.u32(0), L.u64(nrows), L.u32(12), L.u32((16 + (16 * n : U32) : U32)),
+      L.u32(0), L.u32(n), field_nodes_go(nodes, nrows, Nil{}), L.u32(0), L.u32(buf_count), descs])
+    frame_checked(meta, body, body_size)
 
-def record(b: Batch, nrows: U32) -> Bytes:
+def record_counted(b: Batch, nrows: U32) -> R(Sized):
   Batch{+nodes, buffers} = b
-  record_parts(nodes, L.length(U32, nodes), nrows, assemble_body(buffers, BodyAcc{Nil{}, Nil{}, 0, 0}))
+  do R<Sized>:
+    parts : BodyParts <- assemble_body(buffers, Done{BodyAcc{Nil{}, Nil{}, 0, 0}})
+    record_parts(nodes, L.length(U32, nodes), nrows, parts)
+
+def record(b: Batch, nrows: U32) -> R(Bytes):
+  do R<Bytes>:
+    part : Sized <- record_counted(b, nrows)
+    return sized_bytes(part)
 
 def row_groups_done(acc: T.Rows, groups: List<&2, T.Rows>) -> List<&2, T.Rows>:
   match acc:
@@ -319,16 +353,22 @@ def row_groups_go(rows: T.Rows, st: RowGroupStep) -> List<&2, T.Rows>:
 def row_groups(rows: T.Rows, acc: T.Rows, remaining: U32) -> List<&2, T.Rows>:
   row_groups_go(rows, RowGroupStep{acc, remaining, Nil{}})
 
-def records_go(groups: List<&2, T.Rows>, +cols: List<&2, T.Column>, acc: Bytes) -> R(Bytes):
+def records_go(groups: List<&2, T.Rows>, +cols: List<&2, T.Column>, +total: U32, acc: Bytes) -> R(Bytes):
   match groups:
     case Nil{}: Done{List.reverse(&2, U32, push_rev([255,255,255,255,0,0,0,0], acc))}
     case +rows <> rest:
       do R<Bytes>:
         batch : Batch <- columns(cols, rows)
-        records_go(rest, cols, push_rev(record(batch, L.length(List<&2, T.Cell>, rows)), acc))
+        +part : Sized <- record_counted(batch, L.length(List<&2, T.Cell>, rows))
+        +rec_len : U32 = sized_size(part)
+        within_limit(U32.is_le(rec_len, (2147483639 - total : U32)))
+        records_go(rest, cols, (total + rec_len : U32), push_rev(sized_bytes(part), acc))
 
 def encode(table: T.Table) -> R(Bytes):
   T.Table{+cols, rows} = table
   do R<Bytes>:
     defs : List<&2, Bytes> <- fields(cols)
-    records_go(row_groups(rows, Nil{}, T.batch_size()), cols, push_rev(schema(defs), Nil{}))
+    +hdr : Sized <- schema_checked(defs)
+    +hdr_len : U32 = sized_size(hdr)
+    within_limit(U32.is_le(hdr_len, 2147483639))
+    records_go(row_groups(rows, Nil{}, T.batch_size()), cols, hdr_len, push_rev(sized_bytes(hdr), Nil{}))

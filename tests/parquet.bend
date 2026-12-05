@@ -1,6 +1,8 @@
 import Base
 import ../src/table.bend as T
+import ../src/arrow_layout.bend as A
 import ../src/file_bytes.bend as Files
+import ../src/parquet_wire.bend as Wire
 import ../src/parquet_read.bend as Reader
 import ../src/parquet_write.bend as Writer
 import ../src/parquet_hybrid.bend as Hybrid
@@ -215,6 +217,62 @@ def test_snappy() -> IO(Unit):
     output : Files.Bytes <- IO.try(Files.Bytes, IO.pure(Files.Outcome(Files.Bytes), Snappy.decode(265, input)))
     expect(same_bytes(output, expected), "Snappy copy changed bytes across checkpoints or overlaps")
 
+def thrift_bool_list_ok(r: Wire.R(Wire.Bytes & Wire.Value)) -> Bool:
+  match r:
+    case Done{Tuple{Nil{}, Wire.Struct{Wire.Field{1, Wire.Seq{Wire.Flag{True{}} <> Wire.Flag{False{}} <> Wire.Flag{True{}} <> Wire.Flag{False{}} <> Nil{}}} <> Nil{}}}}: True{}
+    case _: False{}
+
+def thrift_map_uuid_ok(r: Wire.R(Wire.Bytes & Wire.Value)) -> Bool:
+  match r:
+    case Done{Tuple{Nil{}, Wire.Struct{Wire.Field{4, Wire.Int{Wire.Small{42}}} <> Wire.Field{3, Wire.Other{}} <> Wire.Field{2, Wire.Other{}} <> Wire.Field{1, Wire.Other{}} <> Nil{}}}}: True{}
+    case _: False{}
+
+def single_42_table(r: Files.Outcome(T.Table)) -> Bool:
+  match r:
+    case Done{T.Table{T.Column{"n", "INTEGER"} <> Nil{}, (T.Signed{0, 42} <> Nil{}) <> Nil{}}}: True{}
+    case _: False{}
+
+def empty_n_table(r: Files.Outcome(T.Table)) -> Bool:
+  match r:
+    case Done{T.Table{T.Column{"n", "INTEGER"} <> Nil{}, Nil{}}}: True{}
+    case _: False{}
+
+def encrypted_error(r: Files.Outcome(T.Table)) -> Bool:
+  match r:
+    case Fail{(22, msg)}: String.eq(msg, "Parquet: encrypted Parquet files are unsupported")
+    case _: False{}
+
+def test_thrift_and_metadata_edges() -> IO(Unit):
+  # Thrift Compact list<bool> uses 1=true and 0=false; byte 2 is invalid in a list.
+  bool_list : Files.Bytes = [25, 66, 1, 0, 1, 0, 0]
+  bad_bool_list : Files.Bytes = [25, 18, 2, 0]
+  # Field 1: empty MAP; field 2: MAP<i32,bool> of 2 entries; field 3: UUID (16 bytes); field 4: i32(42).
+  map_and_uuid = List.concat(&2, U32, [[27, 0, 27, 2, 82, 2, 0, 4, 1, 29], ascending(16n, 0), [21, 84, 0]])
+  # Valid Parquet file whose ColumnMetaData explicitly sets dictionary_page_offset = 0.
+  +page_bytes = Writer.data_page(1, Writer.join([Writer.le32(2), [2, 1], Writer.le32(42)]))
+  +chunk_size = Writer.byte_count(page_bytes, 0)
+  chunk = Writer.join([Writer.i64_field(2, 0), [28], Writer.i32_field(1, 1), [25, 37, 0, 6, 25, 24, 1, 110],
+    Writer.i32_field(1, 0), Writer.i64_field(1, 1), Writer.i64_field(1, chunk_size), Writer.i64_field(1, chunk_size),
+    Writer.i64_field(2, 4), Writer.i64_field(2, 0), [0, 0]])
+  group = Writer.join([[28, 25], Writer.structs(1), chunk, [22], Writer.number(chunk_size), [22, 2, 0]])
+  +dict_zero_foot = Writer.join([[21, 2, 25], Writer.structs(2), [72, 6, 115, 99, 104, 101, 109, 97, 21, 2, 0],
+    Writer.leaf(A.Integer{32, True{}}, [1, 110]), [22, 2, 25], group, [0]])
+  dict_zero_pq = Writer.join([Writer.magic(), page_bytes, dict_zero_foot, Writer.le32(Writer.byte_count(dict_zero_foot, 0)), Writer.magic()])
+  # Zero-row-group Parquet file with and without FileMetaData.encryption_algorithm (field 8).
+  +plain_zero_foot = Writer.join([[21, 2, 25], Writer.structs(2), [72, 6, 115, 99, 104, 101, 109, 97, 21, 2, 0],
+    Writer.leaf(A.Integer{32, True{}}, [1, 110]), [22, 0, 25, 12, 0]])
+  plain_zero_pq = Writer.join([Writer.magic(), plain_zero_foot, Writer.le32(Writer.byte_count(plain_zero_foot, 0)), Writer.magic()])
+  +enc_zero_foot = Writer.join([[21, 2, 25], Writer.structs(2), [72, 6, 115, 99, 104, 101, 109, 97, 21, 2, 0],
+    Writer.leaf(A.Integer{32, True{}}, [1, 110]), [22, 0, 25, 12, 76, 0, 0]])
+  enc_zero_pq = Writer.join([Writer.magic(), enc_zero_foot, Writer.le32(Writer.byte_count(enc_zero_foot, 0)), Writer.magic()])
+  do IO<Unit>:
+    expect(thrift_bool_list_ok(Wire.fields(64, 0, Nil{}, bool_list)), "Thrift Compact list<bool> did not decode 1/0 as True/False")
+    expect(failed(Wire.Bytes & Wire.Value, Wire.fields(64, 0, Nil{}, bad_bool_list)), "Thrift Compact list<bool> accepted invalid boolean byte 2")
+    expect(thrift_map_uuid_ok(Wire.fields(64, 0, Nil{}, map_and_uuid)), "Thrift Compact MAP/UUID skipping failed")
+    expect(single_42_table(Reader.decode(dict_zero_pq)), "Parquet dictionary_page_offset == 0 was not treated as absent")
+    expect(empty_n_table(Reader.decode(plain_zero_pq)), "zero-row-group plain Parquet failed")
+    expect(encrypted_error(Reader.decode(enc_zero_pq)), "encrypted zero-row-group Parquet was accepted")
+
 def main() -> IO(Unit):
   do IO<Unit>:
     +bytes : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/flat-snappy.parquet"))
@@ -224,6 +282,7 @@ def main() -> IO(Unit):
     test_checksums()
     test_snappy()
     test_levels()
+    test_thrift_and_metadata_edges()
     raw : Files.Bytes <- IO.try(Files.Bytes, Files.read("tests/fixtures/primitive-types.parquet"))
     typed : T.Table <- IO.try(T.Table, IO.pure(Files.Outcome(T.Table), Reader.decode(raw)))
     expect(primitive_table(typed), "numeric widths, floating-point words or packed booleans changed")

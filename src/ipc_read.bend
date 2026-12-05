@@ -79,10 +79,10 @@ def metadata_key(r: F.Region, pos: U32, length: U32, unsupported: String) -> F.R
 
 # T.Table has no metadata slots. Check every key/value reference and string
 # boundary without copying application payloads (which may contain any bytes).
-@unsafe def metadata_entries(+r: F.Region, +pos: U32, n: U32, +unsupported: String) -> F.R(Unit):
+def metadata_entries(n: Nat, +r: F.Region, +pos: U32, +unsupported: String) -> F.R(Unit):
   match n:
-    case 0: Done{Unit{}}
-    case k:
+    case 0n: Done{Unit{}}
+    case 1n+k:
       do F.R<Unit>:
         target : U32 <- F.indirect(r, pos)
         +entry : F.Object <- F.object(r, target)
@@ -91,11 +91,11 @@ def metadata_key(r: F.Region, pos: U32, length: U32, unsupported: String) -> F.R
         metadata_key(r, key, key_len, unsupported)
         value : U32 <- F.ref(entry, 1)
         _ : U32 <- F.text_length(r, value)
-        metadata_entries(r, (pos + 4 : U32), (k - 1 : U32), unsupported)
+        metadata_entries(k, r, (pos + 4 : U32), unsupported)
 
 def metadata_vector(r: F.Region, vec: F.Vector, unsupported: String) -> F.R(Unit):
   F.Vector{pos, n} = vec
-  metadata_entries(r, pos, n, unsupported)
+  metadata_entries(U32.to_nat(n), r, pos, unsupported)
 
 def metadata(+o: F.Object, slot: U32, unsupported: String) -> F.R(Unit):
   do F.R<Unit>:
@@ -120,31 +120,31 @@ def field(+r: F.Region, target: U32) -> F.R(Field):
     kind : A.Physical <- physical(tag, ty)
     return Field{name, kind, U32.is_ne(nullable, 0), enc}
 
-@unsafe def read_fields(+r: F.Region, +pos: U32, n: U32, acc: Fields) -> F.R(Fields):
+def read_fields(n: Nat, +r: F.Region, +pos: U32, acc: Fields) -> F.R(Fields):
   match n:
-    case 0: Done{List.reverse(&2, Field, acc)}
-    case k:
+    case 0n: Done{List.reverse(&2, Field, acc)}
+    case 1n+k:
       do F.R<Fields>:
         target : U32 <- F.indirect(r, pos)
         f : Field <- field(r, target)
-        read_fields(r, (pos + 4 : U32), (k - 1 : U32), f <> acc)
+        read_fields(k, r, (pos + 4 : U32), f <> acc)
 
 def schema_fields(r: F.Region, vec: F.Vector) -> F.R(Fields):
   F.Vector{start, count} = vec
-  read_fields(r, start, count, Nil{})
+  read_fields(U32.to_nat(count), r, start, Nil{})
 
-@unsafe def check_features(+r: F.Region, +pos: U32, n: U32) -> F.R(Unit):
+def check_features(n: Nat, +r: F.Region, +pos: U32) -> F.R(Unit):
   match n:
-    case 0: Done{Unit{}}
-    case k:
+    case 0n: Done{Unit{}}
+    case 1n+k:
       do F.R<Unit>:
         feature : U32 <- F.at(r, pos, 8)
         F.check(U32.is_le(feature, 1), "schema requests unsupported features")
-        check_features(r, (pos + 8 : U32), (k - 1 : U32))
+        check_features(k, r, (pos + 8 : U32))
 
 def feature_vector(r: F.Region, v: F.Vector) -> F.R(Unit):
   F.Vector{pos, n} = v
-  check_features(r, pos, n)
+  check_features(U32.to_nat(n), r, pos)
 
 def features(+o: F.Object) -> F.R(Unit):
   do F.R<Unit>:
@@ -168,31 +168,39 @@ def Pairs() -> Data:
 
 # Both FieldNode and Buffer are pairs of little-endian signed 64-bit values.
 # F.word checks that a length or offset fits the reader's U32 representation.
-@unsafe def pairs.go(+bs: F.Bytes, n: U32, acc: Pairs) -> F.R(Pairs):
+def pairs.go(n: Nat, +bs: F.Bytes, acc: Pairs) -> F.R(Pairs):
   match n:
-    case 0: Done{List.reverse(&2, Pair64, acc)}
-    case k:
+    case 0n: Done{List.reverse(&2, Pair64, acc)}
+    case 1n+k:
       do F.R<Pairs>:
         a : U32 <- F.word(bs, 8)
         +second : F.Bytes <- F.drop(bs, 8)
         b : U32 <- F.word(second, 8)
         rest : F.Bytes <- F.drop(second, 8)
-        pairs.go(rest, (k - 1 : U32), Pair64{a, b} <> acc)
+        pairs.go(k, rest, Pair64{a, b} <> acc)
 
 def pairs(r: F.Region, v: F.Vector) -> F.R(Pairs):
   F.Vector{pos, n} = v
   do F.R<Pairs>:
     bytes : F.Bytes <- F.suffix(r, pos)
-    pairs.go(bytes, n, Nil{})
+    pairs.go(U32.to_nat(n), bytes, Nil{})
 
 def Buffers() -> Data:
   List<&2, ArrayData.Buffer>
 
 # Buffers occur in schema order. Advance through the body once, skipping the
 # padding between buffers, and give each decoder only its declared bytes.
-def buffers(refs: Pairs, bs: F.Bytes, prev_offset: U32, +prev_end: U32, +body_len: U32) -> F.R(Buffers):
+# Zero-length buffers (including {offset: 0, length: 0}) emit an empty buffer
+# without advancing the body cursor.
+def buffers(refs: Pairs, bs: F.Bytes, +prev_offset: U32, +prev_end: U32, +body_len: U32) -> F.R(Buffers):
   match refs:
     case Nil{}: Done{Nil{}}
+    case Pair64{+off, 0} <> t:
+      do F.R<Buffers>:
+        F.check(U32.is_zero((off % 8 : U32)), "invalid buffer offset")
+        F.check(F.fits(body_len, off, 0), "buffer extends past message body")
+        rest : Buffers <- buffers(t, bs, prev_offset, prev_end, body_len)
+        return ArrayData.Buffer{Nil{}, 0} <> rest
     case Pair64{+off, +size} <> t:
       do F.R<Buffers>:
         F.check(U32.is_ge(off, prev_end) && U32.is_zero((off % 8 : U32)), "invalid buffer offset")
@@ -239,14 +247,14 @@ def get_rest(c: ColumnData) -> Buffers:
   ColumnData{_, rest} = c
   rest
 
-def read_field(enc: D.Encoding, kind: A.Physical, n: U32, nulls: U32, bufs: Buffers, reg: D.Registry) -> F.R(ColumnData):
+def read_field(enc: D.Encoding, kind: A.Physical, nullable: Bool, n: U32, nulls: U32, bufs: Buffers, reg: D.Registry) -> F.R(ColumnData):
   match enc:
     case D.Plain{}: read_column(kind, n, nulls, bufs)
     case D.Encoded{id, idx}:
       do F.R<ColumnData>:
         dict : D.Dictionary <- D.require(D.lookup(reg, id))
         +c : ColumnData <- read_column(idx, n, nulls, bufs)
-        values : ArrayData.Cells <- D.expand(dict, get_cells(c))
+        values : ArrayData.Cells <- D.expand(dict, nullable, get_cells(c))
         return ColumnData{values, get_rest(c)}
 
 def rows(fields: Fields, nodes: Pairs, bufs: Buffers, +n: U32, +reg: D.Registry) -> F.R(Rows):
@@ -255,19 +263,19 @@ def rows(fields: Fields, nodes: Pairs, bufs: Buffers, +n: U32, +reg: D.Registry)
       do F.R<Rows>:
         F.check(List.is_empty(&2, ArrayData.Buffer, bufs), "extra record batch buffers")
         return Nil{}
-    case Field{_, k, nullable, enc} <> rest Pair64{length, +nulls} <> trailing:
+    case Field{_, k, +nullable, enc} <> rest Pair64{length, +nulls} <> trailing:
       do F.R<Rows>:
         F.check(U32.is_eq(length, n) && U32.is_le(nulls, n), "inconsistent field node")
         F.check(nullable || U32.is_zero(nulls), "null in a required field")
-        +c : ColumnData <- read_field(enc, k, n, nulls, bufs, reg)
+        +c : ColumnData <- read_field(enc, k, nullable, n, nulls, bufs, reg)
         more : Rows <- rows(rest, trailing, get_rest(c), n, reg)
         return prepend(get_cells(c), more)
     case _ _: F.fail(Rows, "field node count differs from schema")
 
-@unsafe def empty_rows_n(n: U32, acc: Rows) -> Rows:
+def empty_rows_n(n: Nat, acc: Rows) -> Rows:
   match n:
-    case 0: acc
-    case k: empty_rows_n((k - 1 : U32), Nil{} <> acc)
+    case 0n: acc
+    case 1n+k: empty_rows_n(k, Nil{} <> acc)
 
 # A zero-column batch can advertise any row count in a few metadata bytes.
 # Bound that expansion while preserving empty rows from ordinary streams.
@@ -277,7 +285,7 @@ def batch_rows(fields: Fields, nodes: Pairs, bs: Buffers, +n: U32, reg: D.Regist
       do F.R<Rows>:
         F.check(List.is_empty(&2, Pair64, nodes) && List.is_empty(&2, ArrayData.Buffer, bs), "unexpected data for zero-column batch")
         F.check(U32.is_le(n, 1048576), "zero-column batch exceeds empty-row materialization limit")
-        return empty_rows_n(n, Nil{})
+        return empty_rows_n(U32.to_nat(n), Nil{})
     case _: rows(fields, nodes, bs, n, reg)
 
 type Batch is Data:
@@ -391,35 +399,42 @@ def materialize(b: Batch, fields: Fields, reg: D.Registry) -> F.R(Rows):
   Batch{n, ns, bs} = b
   batch_rows(fields, ns, bs, n, reg)
 
-@unsafe def batches(f: Frame, +fields: Fields, +reg: D.Registry, acc: Rows) -> F.R(Rows):
-  match f:
-    case End{}: Done{List.reverse(&2, List<&2, T.Cell>, acc)}
-    case Frame{2, header, body, rest}:
+def batches(fuel: Nat, f: Frame, +fields: Fields, +reg: D.Registry, acc: Rows) -> F.R(Rows):
+  match fuel f:
+    case _ End{}: Done{List.reverse(&2, List<&2, T.Cell>, acc)}
+    case 0n _: F.fail(Rows, "message count exceeds stream length")
+    case 1n+k Frame{2, header, body, rest}:
       do F.R<Rows>:
         updated : D.Registry <- dictionary(header, body, reg)
         frame : Frame <- next(rest)
-        batches(frame, fields, updated, acc)
-    case Frame{3, header, body, rest}:
+        batches(k, frame, fields, updated, acc)
+    case 1n+k Frame{3, header, body, rest}:
       do F.R<Rows>:
         b : Batch <- batch(header, body)
         data : Rows <- materialize(b, fields, reg)
         frame : Frame <- next(rest)
-        batches(frame, fields, reg, List.reverse.go(&2, List<&2, T.Cell>, data, acc))
-    case _: F.fail(Rows, "expected dictionary, record batch or end of stream")
+        batches(k, frame, fields, reg, List.reverse.go(&2, List<&2, T.Cell>, data, acc))
+    case _ _: F.fail(Rows, "expected dictionary, record batch or end of stream")
 
-def first(f: Frame) -> F.R(T.Table):
+def first(f: Frame, fuel: Nat) -> F.R(T.Table):
   match f:
     case Frame{1, header, Body{_, 0}, rest}:
       do F.R<T.Table>:
         +fields : Fields <- schema(header)
         frame : Frame <- next(rest)
         reg : D.Registry <- declarations(fields, MTip{})
-        data : Rows <- batches(frame, fields, reg, Nil{})
+        data : Rows <- batches(fuel, frame, fields, reg, Nil{})
         return T.Table{columns(fields), data}
     case _: F.fail(T.Table, "expected initial schema message")
 
+def check_bytes(bs: List<&2, U32>, ok: Bool, acc: U32) -> F.R(U32):
+  match bs ok:
+    case _ False{}: F.fail(U32, "non-byte input")
+    case Nil{} True{}: Done{acc}
+    case b <> tail True{}: check_bytes(tail, U32.is_le(b, 255), U32.inc(acc))
+
 def decode(+bytes: List<&2, U32>) -> Result<&1, &1, (U32 & String), T.Table>:
   do F.R<T.Table>:
-    F.check(A.valid_bytes(bytes), "non-byte input")
+    total : U32 <- check_bytes(bytes, True{}, 0)
     f : Frame <- next(bytes)
-    first(f)
+    first(f, U32.to_nat(total))

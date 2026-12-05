@@ -21,29 +21,26 @@ type Validity is Data:
 
 # The row count is bounded by the value buffer before any flags are allocated.
 # Count nulls while unpacking so validity checks need only one pass.
-@unsafe def bits_counted(n: U32, bs: F.Bytes, left: U32, word: U32, nulls: U32, acc: Bools) -> F.R(Bools & U32):
-  match n:
-    case 0: Done{(List.reverse(&2, Bool, acc), nulls)}
-    case k: bits_step(left, k, bs, word, nulls, acc)
-
-@unsafe def bits_step(left: U32, k: U32, bs: F.Bytes, +word: U32, +nulls: U32, acc: Bools) -> F.R(Bools & U32):
-  match left:
-    case 0: bits_refill(bs, k, nulls, acc)
-    case b:
+def bits_counted(n: Nat, left: U32, bs: F.Bytes, +word: U32, +nulls: U32, acc: Bools) -> F.R(Bools & U32):
+  match n left:
+    case 0n _: Done{(List.reverse(&2, Bool, acc), nulls)}
+    case 1n+k 0:
+      match bs:
+        case Nil{}: F.fail(Bools & U32, "truncated bitmap")
+        case +h <> t:
+          +set = U32.is_ne((h .&. 1 : U32), 0)
+          next_nulls = Bool.pick(U32, set, nulls, U32.inc(nulls))
+          bits_counted(k, 7, t, (h >> 1n : U32), next_nulls, set <> acc)
+    case 1n+k b:
       +set = U32.is_ne((word .&. 1 : U32), 0)
       next_nulls = Bool.pick(U32, set, nulls, U32.inc(nulls))
-      bits_counted((k - 1 : U32), bs, (b - 1 : U32), (word >> 1n : U32), next_nulls, set <> acc)
-
-@unsafe def bits_refill(bs: F.Bytes, k: U32, nulls: U32, acc: Bools) -> F.R(Bools & U32):
-  match bs:
-    case Nil{}: F.fail(Bools & U32, "truncated bitmap")
-    case h <> t: bits_counted(k, t, 8, h, nulls, acc)
+      bits_counted(k, (b - 1 : U32), bs, (word >> 1n : U32), next_nulls, set <> acc)
 
 def bitmap_counted(+n: U32, buf: Buffer) -> F.R(Bools & U32):
   Buffer{bs, length} = buf
   do F.R<Bools & U32>:
     F.check(U32.is_le(((n + 7 : U32) / 8 : U32), length), "truncated bitmap")
-    bits_counted(n, bs, 0, 0, 0, Nil{})
+    bits_counted(U32.to_nat(n), 0, bs, 0, 0, Nil{})
 
 def bitmap(n: U32, buf: Buffer) -> F.R(Bools):
   do F.R<Bools>:
@@ -146,19 +143,15 @@ def fixed_flagged(flags: Bools, +p: A.Physical, +size: U32, state: F.R(F.Bytes &
     case h <> t Done{Tuple{bs, acc}}:
       fixed_flagged(t, p, size, fixed_step_next(read_fixed(size, bs), h, p, acc))
 
-@unsafe def fixed_all_step(n: U32, +p: A.Physical, +size: U32, bs: F.Bytes, acc: Cells) -> F.R(Cells):
-  match n:
-    case 0: Done{List.reverse(&2, T.Cell, acc)}
-    case k: fixed_all((k - 1 : U32), p, size, fixed_step_next(read_fixed(size, bs), True{}, p, acc))
-
-@unsafe def fixed_all(n: U32, p: A.Physical, size: U32, state: F.R(F.Bytes & Cells)) -> F.R(Cells):
-  match state:
-    case Fail{err}: Fail{err}
-    case Done{Tuple{bs, acc}}: fixed_all_step(n, p, size, bs, acc)
+def fixed_all(n: Nat, +p: A.Physical, +size: U32, state: F.R(F.Bytes & Cells)) -> F.R(Cells):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{Tuple{_, acc}}: Done{List.reverse(&2, T.Cell, acc)}
+    case 1n+k Done{Tuple{bs, acc}}: fixed_all(k, p, size, fixed_step_next(read_fixed(size, bs), True{}, p, acc))
 
 def fixed_for(v: Validity, p: A.Physical, size: U32, bs: F.Bytes) -> F.R(Cells):
   match v:
-    case AllValid{n}: fixed_all(n, p, size, Done{(bs, Nil{})})
+    case AllValid{n}: fixed_all(U32.to_nat(n), p, size, Done{(bs, Nil{})})
     case Bitmap{flags}: fixed_flagged(flags, p, size, Done{(bs, Nil{})})
 
 def bool_flagged(flags: Bools, values: Bools, acc: Cells) -> Cells:
@@ -241,21 +234,15 @@ def variable_flagged(flags: Bools, +text: Bool, +data_len: U32, state: F.R(VarSt
     case Nil{} Done{VarState{_, _, _, acc}}: Done{List.reverse(&2, T.Cell, acc)}
     case h <> t Done{st}: variable_flagged(t, text, data_len, var_step(h, text, data_len, st))
 
-@unsafe def variable_all_step(n: U32, +text: Bool, +data_len: U32, st: VarState) -> F.R(Cells):
-  match n:
-    case 0:
-      VarState{_, _, _, acc} = st
-      Done{List.reverse(&2, T.Cell, acc)}
-    case k: variable_all((k - 1 : U32), text, data_len, var_step(True{}, text, data_len, st))
-
-@unsafe def variable_all(n: U32, text: Bool, data_len: U32, state: F.R(VarState)) -> F.R(Cells):
-  match state:
-    case Fail{err}: Fail{err}
-    case Done{st}: variable_all_step(n, text, data_len, st)
+def variable_all(n: Nat, +text: Bool, +data_len: U32, state: F.R(VarState)) -> F.R(Cells):
+  match n state:
+    case _ Fail{err}: Fail{err}
+    case 0n Done{VarState{_, _, _, acc}}: Done{List.reverse(&2, T.Cell, acc)}
+    case 1n+k Done{st}: variable_all(k, text, data_len, var_step(True{}, text, data_len, st))
 
 def variable_for(v: Validity, text: Bool, offsets: F.Bytes, start: U32, bs: F.Bytes, data_len: U32) -> F.R(Cells):
   match v:
-    case AllValid{n}: variable_all(n, text, data_len, Done{VarState{offsets, start, bs, Nil{}}})
+    case AllValid{n}: variable_all(U32.to_nat(n), text, data_len, Done{VarState{offsets, start, bs, Nil{}}})
     case Bitmap{flags}: variable_flagged(flags, text, data_len, Done{VarState{offsets, start, bs, Nil{}}})
 
 def var_values_start(off: OffsetStep, text: Bool, +n: U32, nulls: U32, validity_bytes: Buffer, length: U32, data: Buffer) -> F.R(Cells):

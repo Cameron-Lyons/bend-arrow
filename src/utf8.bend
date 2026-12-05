@@ -41,39 +41,53 @@ def decode.check(ok: Bool, msg: String) -> Result<&1, &1, (U32 & String), Unit>:
     case True{}: Done{Unit{}}
     case False{}: Fail{(22, msg)}
 
-# Decode text strictly, including checks for overlong forms and surrogate code points.
-@unsafe def decode.go(bs: List<&2, U32>, acc: String) -> Result<&1, &1, (U32 & String), String>:
-  match bs:
-    case Nil{}: Done{String.reverse(acc)}
-    case +h <> t:
-      decode.lead(h, t, acc, U32.is_lt(h, 128), U32.is_lt(h, 224), U32.is_lt(h, 240))
+type DecodeState is Data:
+  Lead{}
+  Cont{left: U32, word: U32, minimum: U32}
 
-@unsafe def decode.lead(+h: U32, tail: List<&2, U32>, acc: String, ascii: Bool, two: Bool, three: Bool) -> Result<&1, &1, (U32 & String), String>:
-  match ascii two three:
-    case True{} _ _: decode.go(tail, SCon{Chr{h}, acc})
-    case _ True{} _:
-      do Result<&1, &1, (U32 & String), String>:
+type DecodeAcc is Data:
+  DecodeAcc{state: DecodeState, acc: String}
+
+def decode.start(+h: U32, acc: String, two: Bool, three: Bool) -> Result<&1, &1, (U32 & String), DecodeAcc>:
+  match two three:
+    case True{} _:
+      do Result<&1, &1, (U32 & String), DecodeAcc>:
         decode.check(U32.is_ge(h, 194), "invalid UTF-8 leading byte")
-        decode.cont(1, U32.and(h, 31), 128, tail, acc)
-    case _ _ True{}: decode.cont(2, U32.and(h, 15), 2048, tail, acc)
-    case _ _ _:
-      do Result<&1, &1, (U32 & String), String>:
+        return DecodeAcc{Cont{1, U32.and(h, 31), 128}, acc}
+    case _ True{}: Done{DecodeAcc{Cont{2, U32.and(h, 15), 2048}, acc}}
+    case _ _:
+      do Result<&1, &1, (U32 & String), DecodeAcc>:
         decode.check(U32.is_le(h, 244), "invalid UTF-8 leading byte")
-        decode.cont(3, U32.and(h, 7), 65536, tail, acc)
+        return DecodeAcc{Cont{3, U32.and(h, 7), 65536}, acc}
 
-@unsafe def decode.cont(n: U32, +word: U32, minimum: U32, bs: List<&2, U32>, acc: String) -> Result<&1, &1, (U32 & String), String>:
-  match n:
-    case 0:
-      do Result<&1, &1, (U32 & String), String>:
+def decode.lead_step(+h: U32, acc: String, ascii: Bool) -> Result<&1, &1, (U32 & String), DecodeAcc>:
+  match ascii:
+    case True{}: Done{DecodeAcc{Lead{}, SCon{Chr{h}, acc}}}
+    case False{}: decode.start(h, acc, U32.is_lt(h, 224), U32.is_lt(h, 240))
+
+def decode.cont_done(left: U32, +word: U32, minimum: U32, acc: String) -> Result<&1, &1, (U32 & String), DecodeAcc>:
+  match left:
+    case 1:
+      do Result<&1, &1, (U32 & String), DecodeAcc>:
         decode.check(U32.is_ge(word, minimum) && U32.is_le(word, 1114111) && (U32.is_lt(word, 55296) || U32.is_gt(word, 57343)), "invalid UTF-8 code point")
-        decode.go(bs, SCon{Chr{word}, acc})
-    case k:
-      match bs:
-        case Nil{}: Fail{(22, "truncated UTF-8")}
-        case +h <> t:
-          do Result<&1, &1, (U32 & String), String>:
-            decode.check(U32.is_eq(U32.and(h, 192), 128), "invalid UTF-8 continuation")
-            decode.cont((k - 1 : U32), (word * 64 + (h .&. 63) : U32), minimum, t, acc)
+        return DecodeAcc{Lead{}, SCon{Chr{word}, acc}}
+    case k: Done{DecodeAcc{Cont{(k - 1 : U32), word, minimum}, acc}}
+
+def decode.cont_step(+h: U32, left: U32, word: U32, minimum: U32, acc: String) -> Result<&1, &1, (U32 & String), DecodeAcc>:
+  do Result<&1, &1, (U32 & String), DecodeAcc>:
+    decode.check(U32.is_eq(U32.and(h, 192), 128), "invalid UTF-8 continuation")
+    decode.cont_done(left, (word * 64 + (h .&. 63) : U32), minimum, acc)
+
+# Decode text strictly, including checks for overlong forms and surrogate code points.
+def decode.go(bs: List<&2, U32>, state: Result<&1, &1, (U32 & String), DecodeAcc>) -> Result<&1, &1, (U32 & String), String>:
+  match bs state:
+    case _ Fail{err}: Fail{err}
+    case Nil{} Done{DecodeAcc{Lead{}, acc}}: Done{String.reverse(acc)}
+    case Nil{} Done{DecodeAcc{Cont{_, _, _}, _}}: Fail{(22, "truncated UTF-8")}
+    case +h <> t Done{DecodeAcc{Lead{}, acc}}:
+      decode.go(t, decode.lead_step(h, acc, U32.is_lt(h, 128)))
+    case h <> t Done{DecodeAcc{Cont{left, word, minimum}, acc}}:
+      decode.go(t, decode.cont_step(h, left, word, minimum, acc))
 
 def decode(bs: List<&2, U32>) -> Result<&1, &1, (U32 & String), String>:
-  decode.go(bs, "")
+  decode.go(bs, Done{DecodeAcc{Lead{}, ""}})

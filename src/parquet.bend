@@ -1,5 +1,5 @@
 import Base
-import ./duckdb.bend as DB
+import ./db.bend as DB
 import ./arrow.bend as Arrow
 import ./table.bend as T
 import ./file_bytes.bend as F

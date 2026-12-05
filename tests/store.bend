@@ -1,7 +1,7 @@
 import Base
 import ../src/store.bend as S
 import ../src/file_bytes.bend as F
-import ../src/duckdb.bend as DB
+import ../src/db.bend as DB
 import ../src/catalog.bend as C
 
 def initial() -> S.Cursor:
