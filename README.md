@@ -10,10 +10,10 @@ BendHub package versions use Bend 2's four-part format (`0.1.0.0`, corresponding
 
 ```python
 import Base
-import bend-arrow@0.1.0.0/src/db.bend as DB
-import bend-arrow@0.1.0.0/src/table.bend as T
-import bend-arrow@0.1.0.0/src/parquet.bend as Parquet
-import bend-arrow@0.1.0.0/src/arrow.bend as Arrow
+import cameron-lyons-bend-arrow@0.1.0.0/src/db.bend as DB
+import cameron-lyons-bend-arrow@0.1.0.0/src/table.bend as T
+import cameron-lyons-bend-arrow@0.1.0.0/src/parquet.bend as Parquet
+import cameron-lyons-bend-arrow@0.1.0.0/src/arrow.bend as Arrow
 ```
 
 The root entrypoint [package.bend](package.bend) imports every public module (`src/arrow.bend`, `src/db.bend`, `src/parquet.bend`, `src/sql.bend`, `src/table.bend`, `src/store.bend`, `src/catalog.bend`) and ships MIT license files beside both the root and `src/` modules.
