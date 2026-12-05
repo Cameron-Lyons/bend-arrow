@@ -23,8 +23,6 @@ def id(+obj: F.Object) -> F.R(String):
     pos : U32 <- F.slot(obj, 0, 8)
     id_at(F.data(obj), pos)
 
-# Push each new value onto the front of a persistent index. The newest value
-# has position zero, so deltas require no copying of earlier dictionary values.
 type Values is Data:
   Values{count: U32, entries: Index.Index(T.Cell)}
 

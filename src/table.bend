@@ -1,7 +1,5 @@
 import Base
 
-# The high and low words preserve every bit of 64-bit numbers, including signed
-# two's-complement integers and IEEE 754 binary64 values.
 type TimeUnit is Data:
   Second{}
   Millisecond{}
@@ -89,7 +87,6 @@ def take_rows(rows: Rows, +n: U32, acc: Rows) -> RowBatch:
 def batch_size() -> U32:
   2048
 
-# Named POSIX errno constants used across bend-arrow Fallible outcomes.
 def err_noent() -> U32:
   2
 
@@ -136,7 +133,6 @@ def err_name(+code: U32) -> String:
 def Words64() -> Data:
   Sigma<&2, &2, U32, _ => U32>
 
-# Ergonomic 64-bit integer and IEEE 754 floating-point cell constructors and accessors.
 def int64_from_u32(n: U32) -> Cell:
   Signed{0, n}
 
@@ -262,7 +258,6 @@ def cell_struct(fields: List<&2, Cell>) -> Cell:
 def cell_map(entries: List<&2, MapEntry>) -> Cell:
   MapVal{entries}
 
-# Canonical formatting and parsing of logical and nested DataTypes into Column.sql_type strings.
 def show_i32_neg(is_min: Bool, +bits: U32) -> String:
   match is_min:
     case True{}: "-2147483648"
@@ -369,7 +364,6 @@ def column_of(name: String, dt: DataType) -> Column:
 def type_eq(a: DataType, b: DataType) -> Bool:
   String.eq(format_type(a), format_type(b))
 
-# Parser for DataType strings.
 type StrStep is Data:
   StrStep{value: String, rest: String}
 

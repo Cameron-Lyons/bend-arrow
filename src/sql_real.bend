@@ -124,7 +124,6 @@ def div_bit(d: Division) -> U32:
   Division{_, b} = d
   b
 
-# Long division by two on the whole-number digits, most significant first.
 def half(xs: Digits, carry: U32, acc: Digits) -> Division:
   match xs:
     case Nil{}: Division{trim(List.reverse(&2, U32, acc)), carry}
@@ -140,8 +139,6 @@ def integer_bits(fuel: Nat, xs: Digits, acc: Digits, msg: String) -> L.Checked(D
       +part = half(ds, 0, Nil{})
       integer_bits(k, div_digits(part), div_bit(part) <> acc, msg)
 
-# Double fractional decimal digits, least significant first. The carry is
-# the next binary digit. Keeping the remainder lets us round ties to even.
 def twice(xs: Digits, carry: U32, acc: Digits) -> Division:
   match xs:
     case Nil{}: Division{trim(List.reverse(&2, U32, acc)), carry}

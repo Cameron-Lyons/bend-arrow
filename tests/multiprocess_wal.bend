@@ -110,14 +110,12 @@ def run_coordinator(+self: String, +path: String) -> IO(Unit):
     +init : DB.Connection <- IO.try(DB.Connection, DB.open(path))
     IO.try(Unit, DB.exec(init, "CREATE TABLE mp_log(id INT PRIMARY KEY, worker INT NOT NULL, tag VARCHAR NOT NULL DEFAULT 'mp')"))
     IO.try(Unit, DB.close(init))
-    # Spawn 3 separate OS processes writing concurrently to the same .benddb file.
     c1 : Chan(U32) <- IO.fork(U32, spawn_worker(self, path, "1", "15"))
     c2 : Chan(U32) <- IO.fork(U32, spawn_worker(self, path, "2", "15"))
     c3 : Chan(U32) <- IO.fork(U32, spawn_worker(self, path, "3", "15"))
     wait_worker(c1)
     wait_worker(c2)
     wait_worker(c3)
-    # Open fresh and verify zero corruption, zero lost commits, and full integrity.
     +vdb : DB.Connection <- IO.try(DB.Connection, DB.open(path))
     cnt : T.Table <- IO.try(T.Table, DB.query(vdb, "SELECT count(*) FROM mp_log"))
     assert(scalar_eq(cnt, 45), "expected exactly 45 rows across 3 concurrent OS writers")
@@ -129,7 +127,6 @@ def run_coordinator(+self: String, +path: String) -> IO(Unit):
     assert(scalar_eq(tags, 45), "DEFAULT tag missing after concurrent OS commits")
     IO.try(Unit, DB.vacuum(vdb))
     IO.try(Unit, DB.close(vdb))
-    # Reopen post-VACUUM and verify rows + PRIMARY KEY persistence.
     +post : DB.Connection <- IO.try(DB.Connection, DB.open(path))
     cnt2 : T.Table <- IO.try(T.Table, DB.query(post, "SELECT count(*) FROM mp_log"))
     assert(scalar_eq(cnt2, 45), "row count changed after VACUUM")

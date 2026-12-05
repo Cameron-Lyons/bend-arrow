@@ -1,4 +1,3 @@
-// Run the pure codecs from Bend's generated module without its native backend.
 import { readFileSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';

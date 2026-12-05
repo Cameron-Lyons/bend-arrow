@@ -14,10 +14,6 @@ import ./parquet_dremel.bend as D
 def Rows() -> Data:
   T.Rows
 
-# ============================================================================
-# PARQUET SCHEMA PARSING (FLAT, LOGICAL, AND NESTED DREMEL TREES)
-# ============================================================================
-
 def signed_flag(v: W.Value) -> W.R(Bool):
   match v:
     case W.Flag{b}: Done{b}
@@ -451,10 +447,6 @@ def collect_all_leaves(nodes: List<&2, D.SchemaNode>) -> List<&2, D.LeafSpec>:
     case Nil{}: Nil{}
     case node <> rest: List.append(&2, D.LeafSpec, D.collect_leaves(node), collect_all_leaves(rest))
 
-# ============================================================================
-# PLAIN / DICTIONARY / RLE VALUE DECODERS (SCALAR + DATE32 + TIMESTAMP + DECIMAL128)
-# ============================================================================
-
 def binary_value(dt: T.DataType, bytes: W.Bytes) -> W.R(T.Cell):
   match dt:
     case T.TBinary{}: Done{T.Bytes{bytes}}
@@ -684,10 +676,6 @@ def page_values(enc: U32, n: U32, p: U32, dt: T.DataType, tlen: U32, dict: Dicti
     case 8: dict_cells(n, dict, data)
     case _: W.fail(List<&2, T.Cell>, "unsupported data page encoding")
 
-# ============================================================================
-# DREMEL REPETITION & DEFINITION LEVEL DECODING
-# ============================================================================
-
 def count_present_step(ok: Bool, is_max: Bool, +acc: U32) -> W.R(U32):
   match ok:
     case False{}: W.fail(U32, "definition level exceeds schema maximum")
@@ -785,10 +773,6 @@ def zip_items_loop(reps: W.Bytes, defs: W.Bytes, +max_def: U32, state: W.R(ZipSt
 
 def zip_items_go(reps: W.Bytes, defs: W.Bytes, cells: List<&2, T.Cell>, max_def: U32, acc: D.ItemStream) -> W.R(D.ItemStream):
   zip_items_loop(reps, defs, max_def, Done{ZipState{cells, acc}})
-
-# ============================================================================
-# PAGE DECOMPRESSION, CRC-32, AND PAGE LOOP
-# ============================================================================
 
 def decompress(codec: U32, expected: U32, +data: W.Bytes) -> W.R(W.Bytes):
   match codec:
@@ -921,10 +905,6 @@ def pages(fuel: Nat, +limit: U32, +codec: U32, +leaf: D.LeafSpec, +dict: Diction
     case 0n Done{_}: W.fail(D.ItemStream, "page count exceeds chunk size")
     case 1n+k Done{PageLoop{input, left, acc}}:
       pages(k, limit, codec, leaf, dict, page_step(limit, codec, leaf, dict, input, left, acc))
-
-# ============================================================================
-# METADATA PRE-PARSING & SINGLE-CHUNK / SINGLE-ROW-GROUP DECODING
-# ============================================================================
 
 type ChunkMeta is Data:
   ChunkMeta{
@@ -1068,10 +1048,6 @@ def reassemble_nodes(nodes: List<&2, D.SchemaNode>, +nrows: U32, streams: D.Item
         rows : Rows <- reassemble_nodes(rest, nrows, D.ss_rest(sp))
         prepend_cells(cells, rows)
     case Nil{}: W.fail(Rows, "Parquet requires at least one column")
-
-# ============================================================================
-# FULL IN-MEMORY DECODE
-# ============================================================================
 
 def offset_bytes(found: Maybe<&2, W.Bytes>) -> W.R(W.Bytes):
   match found:

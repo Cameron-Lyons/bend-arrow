@@ -30,7 +30,6 @@ build/benchmark: tests/benchmark.bend $(LIB) | build
 build/ipc-interop: tests/ipc_interop.bend $(LIB) | build
 	$(BEND) $< -o $@
 
-# Optional independent codec verification; requires PyArrow in PYTHON's environment.
 test-interop: build/ipc-interop
 	$(PYTHON) tests/ipc_interop.py ./build/ipc-interop
 

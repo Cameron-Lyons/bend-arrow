@@ -1,7 +1,5 @@
 import Base
 
-# A skew binary random-access list. Prepending a byte or dictionary entry costs
-# O(1); looking up a decoded Snappy back-reference or dictionary ID costs O(log n).
 type Tree<-A: Data> is Data:
   Tip{v: A}
   Branch{v: A, l: Tree<A>, r: Tree<A>}

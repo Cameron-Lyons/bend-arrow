@@ -78,7 +78,6 @@ def decode.cont_step(+h: U32, left: U32, word: U32, minimum: U32, acc: String) -
     decode.check(U32.is_eq(U32.and(h, 192), 128), "invalid UTF-8 continuation")
     decode.cont_done(left, (word * 64 + (h .&. 63) : U32), minimum, acc)
 
-# Decode text strictly, including checks for overlong forms and surrogate code points.
 def decode.go(bs: List<&2, U32>, state: Result<&1, &1, (U32 & String), DecodeAcc>) -> Result<&1, &1, (U32 & String), String>:
   match bs state:
     case _ Fail{err}: Fail{err}

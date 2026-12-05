@@ -2,10 +2,6 @@ import Base
 import ./parquet_wire.bend as W
 import ./random_access_list.bend as Index
 
-# =============================================================================
-# 1. Basic bit, byte, and list helpers
-# =============================================================================
-
 def shl(x: U32, k: U32) -> U32:
   U32.shln(x, U32.to_nat(k))
 
@@ -65,10 +61,6 @@ def push_le24(+v: U32, acc: W.Bytes) -> W.Bytes:
 def push_le32(+v: U32, acc: W.Bytes) -> W.Bytes:
   ((v >> 24n) .&. 255 : U32) <> ((v >> 16n) .&. 255 : U32) <> ((v >> 8n) .&. 255 : U32) <> (v .&. 255 : U32) <> acc
 
-# =============================================================================
-# 2. Exact 64-bit arithmetic and XXH64 (seed = 0)
-# =============================================================================
-
 type U64 is Data:
   U64{hi: U32, lo: U32}
 
@@ -107,7 +99,6 @@ def mul64(a: U64, b: U64) -> U64:
   hi = (hi_low + (ah * bl) + (al * bh) : U32)
   U64{hi, lo}
 
-# Rotate left by r where 1 <= r <= 31, comp = 32 - r.
 def rotl64(x: U64, +r: Nat, +comp: Nat) -> U64:
   U64{+hi, +lo} = x
   U64{((hi << r) .|. (lo >> comp) : U32), ((lo << r) .|. (hi >> comp) : U32)}
@@ -253,16 +244,11 @@ def xxh_start(+bs: W.Bytes, st: StripeRead) -> U32:
       v2 = xxh_round(prime64_2(), l2)
       v3 = xxh_round(U64{0, 0}, l3)
       v4 = xxh_round(sub64(U64{0, 0}, prime64_1()), l4)
-      # Fuel: rest has at most 2^32 bytes -> count/32 + 1 stripes.
       total = W.count(U32, rest)
       xxh_stripes(U32.to_nat(((total >> 5n) + 1 : U32)), v1, v2, v3, v4, 32, rest, xxh_read32(rest))
 
 def xxh64_low32(+bytes: W.Bytes) -> U32:
   xxh_start(bytes, xxh_read32(bytes))
-
-# =============================================================================
-# 3. Checkpointed Output Window (O(log n) seek, O(1) emit, overlapping copy)
-# =============================================================================
 
 type Output is Data:
   Out{size: U32, checkpoints: Index.Index(W.Bytes), reversed: W.Bytes}
@@ -344,10 +330,6 @@ def out_copy(+n: U32, +offset: U32, +out: Output) -> W.R(Output):
     +bytes : W.Bytes <- out_window(source, span, Nil{})
     out_replay(U32.to_nat(n), bytes, bytes, out)
 
-# =============================================================================
-# 4. Forward LSB-first bitstream reader (for FSE distribution headers)
-# =============================================================================
-
 type FwdBits is Data:
   FwdBits{bytes: W.Bytes, cur: U32, avail: U32}
 
@@ -380,10 +362,6 @@ def fwd_read_fin(r: W.R(FwdBits), +n: U32) -> W.R(FwdBits & U32):
 def fwd_read(fb: FwdBits, +n: U32) -> W.R(FwdBits & U32):
   FwdBits{bs, cur, +avail} = fb
   fwd_read_fin(fwd_refill_step(4n, U32.is_lt(avail, n), FwdBits{bs, cur, avail}, n), n)
-
-# =============================================================================
-# 5. Reverse MSB-first bitstream reader (FSE weights, Huffman, Sequences)
-# =============================================================================
 
 type RevBits is Data:
   RevBits{rev: W.Bytes, buf: U32, avail: U32, total_left: U32}
@@ -490,15 +468,9 @@ def rev_consume(rb: RevBits, +n: U32) -> W.R(RevBits):
   RevBits{rev, buf, avail, +total} = rb
   rev_consume_go(U32.is_le(n, total), rev, buf, avail, total, n)
 
-
-# =============================================================================
-# 6. FSE distribution header parser and decoding table builder
-# =============================================================================
-
 type FseHeader is Data:
   FseHeader{rest: W.Bytes, al: U32, probs: List<&2, U32>}
 
-# Encoded probs: 0 => -1 (less than 1), 1 => 0 (absent), k >= 2 => k - 1.
 def fse_push_zeros(r: U32, acc: List<&2, U32>) -> List<&2, U32>:
   match r:
     case 0: acc
@@ -633,10 +605,6 @@ def fse_hdr_start(r: W.R(FwdBits & U32), max_sym: U32, max_al: U32) -> W.R(FseHe
 def read_fse_header(bs: W.Bytes, max_sym: U32, max_al: U32) -> W.R(FseHeader):
   fse_hdr_start(fwd_read(fwd_init(bs), 4), max_sym, max_al)
 
-# =============================================================================
-# 7. FSE decoding table builder (O(1) flat Array<U32> entries)
-# =============================================================================
-
 type FseTable is Type:
   FseTable{al: U32, entries: Array<U32>}
 
@@ -763,10 +731,6 @@ def fse_table_get(tbl: FseTable, i: U32) -> (FseTable & U32):
   FseTable{al, entries} = tbl
   fse_table_get_fin(al, entries[i])
 
-# =============================================================================
-# 8. Huffman tree description (Direct 4-bit & 2-state FSE) and stream decoder
-# =============================================================================
-
 type HuffTable is Type:
   HuffTable{max_bits: U32, entries: Array<U32>}
 
@@ -778,7 +742,6 @@ def huff_get(tbl: HuffTable, i: U32) -> (HuffTable & U32):
   HuffTable{mb, entries} = tbl
   huff_get_fin(mb, entries[i])
 
-# Direct 4-bit weights (headerByte >= 128)
 def huff_direct_loop(bs: W.Bytes, rem: U32, acc: List<&2, U32>) -> W.R(W.Bytes & List<&2, U32>):
   match bs rem:
     case rest 0: Done{(rest, List.reverse(&2, U32, acc))}
@@ -788,7 +751,6 @@ def huff_direct_loop(bs: W.Bytes, rem: U32, acc: List<&2, U32>) -> W.R(W.Bytes &
       huff_direct_loop(rest, (k - 2 : U32), (b .&. 15 : U32) <> (b >> 4n : U32) <> acc)
     case Nil{} _: W.fail(W.Bytes & List<&2, U32>, "truncated ZSTD direct Huffman weights")
 
-# 2-state interleaved FSE weight decoder (headerByte < 128)
 type FseWState is Type:
   FwDone{res: W.R(List<&2, U32>)}
   FwCont{tbl: FseTable, rb: RevBits, s1: U32, s2: U32, cnt: U32, acc: List<&2, U32>}
@@ -883,7 +845,6 @@ def fw_after_hdr(r: W.R(FseHeader)) -> W.R(List<&2, U32>):
     case Done{FseHeader{stream, +al, probs}}:
       fw_after_tbl(build_fse_table(al, probs), al, stream)
 
-# Build Huffman table from decoded weights (excluding derived last symbol).
 type HuffSum is Type:
   HSum{wsum: U32, n: U32, rank_cnt: Array<U32>}
 
@@ -1033,7 +994,6 @@ def parse_huff_table(bs: W.Bytes) -> W.R(W.Bytes & HuffTable):
     case Nil{}: W.fail(W.Bytes & HuffTable, "truncated ZSTD Huffman tree header")
     case +hb <> rest: huff_parse_hdr(U32.is_ge(hb, 128), hb, rest)
 
-# Huffman reverse bitstream decoder (accumulates bytes in reverse onto acc_rev)
 type HuffDecState is Type:
   HdErr{err: U32 & String}
   HdCont{tbl: HuffTable, rb: RevBits, acc: W.Bytes}
@@ -1091,13 +1051,7 @@ def decode_huff_stream(count: U32, tbl: HuffTable, stream: W.Bytes, slen: U32, a
     case 0 0: Done{(tbl, acc)}
     case c l: huff_dec_with_rb(rev_init(stream, l), c, tbl, acc)
 
-
-
-# =============================================================================
-# 9. Predefined FSE distributions and LL / ML code tables (RFC 8878)
-# =============================================================================
-
-# Encoded probs: 0 => -1, 1 => 0, k >= 2 => k - 1.
+# RFC 8878 predefined FSE probabilities biased by +1 (0 means -1, 1 means 0, k >= 2 means k - 1).
 def predef_ll_probs() -> List<&2, U32>:
   [5, 4, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 3, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3, 3, 4, 3, 2, 2, 2, 2, 2, 0, 0, 0, 0]
 
@@ -1176,10 +1130,6 @@ def ml_code_info_go(small: Bool, +code: U32) -> W.R(CodeInfo):
 def ml_code_info(+code: U32) -> W.R(CodeInfo):
   ml_code_info_go(U32.is_le(code, 31), code)
 
-# =============================================================================
-# 10. Literals section decoder (Raw, RLE, Compressed 1/4-stream, Treeless)
-# =============================================================================
-
 type LitOut is Type:
   LitOut{rest: W.Bytes, literals: W.Bytes, lit_len: U32, huff: Maybe<&1, HuffTable>}
 
@@ -1216,7 +1166,6 @@ def lit_parse_rr(is_rle: Bool, sfmt: U32, b0: U32, rest: W.Bytes, max_blk: U32, 
       lit_raw_or_rle(is_rle, ((b0 >> 4n) .|. (b1 << 4n) .|. (b2 << 12n) : U32), max_blk, more, huff)
     case _ _: W.fail(LitOut, "truncated ZSTD literals header")
 
-# 4-stream Huffman helper
 def lit_4s_fin(r: W.R(HuffTable & W.Bytes), rest: W.Bytes, rsize: U32) -> W.R(LitOut):
   match r:
     case Fail{e}: Fail{e}
@@ -1356,10 +1305,6 @@ def decode_literals(bs: W.Bytes, max_blk: U32, huff: Maybe<&1, HuffTable>) -> W.
     case +b0 <> rest:
       lit_dispatch((b0 .&. 3 : U32), ((b0 >> 2n) .&. 3 : U32), b0, rest, max_blk, huff)
 
-# =============================================================================
-# 11. Sequences section decoder (tables, reverse bitstream, repeat offsets)
-# =============================================================================
-
 def seq_table_rle_chk(ok: Bool, sym: U32, rest: W.Bytes) -> W.R(W.Bytes & FseTable):
   match ok:
     case False{}: W.fail(W.Bytes & FseTable, "ZSTD RLE sequence symbol out of range")
@@ -1384,7 +1329,6 @@ def decode_seq_table(mode: U32, bs: W.Bytes, +max_sym: U32, max_al: U32, pre_al:
     case _ _ None{}: W.fail(W.Bytes & FseTable, "ZSTD repeat sequence table without prior table")
     case _ rest Some{tbl}: Done{(rest, tbl)}
 
-# Repeat offsets (RFC 8878 §3.1.1.5)
 type RepOut is Data:
   RepOut{actual_off: U32, r1: U32, r2: U32, r3: U32}
 
@@ -1422,7 +1366,6 @@ def resolve_offset_go(is_new: Bool, +off_val: U32, lit_len: U32, r1: U32, r2: U3
 def resolve_offset(+off_val: U32, lit_len: U32, r1: U32, r2: U32, r3: U32) -> W.R(RepOut):
   resolve_offset_go(U32.is_gt(off_val, 3), off_val, lit_len, r1, r2, r3)
 
-# Sequence execution state
 type SeqCtx is Data:
   SeqCtx{
     rb: RevBits,
@@ -1630,10 +1573,6 @@ def seq_init_rb(r: W.R(RevBits), nb_seqs: U32, ll_tbl: FseTable, of_tbl: FseTabl
       FseTable{+ml_al, ml_e} = ml_tbl
       seq_init_ll(rev_read(rb, ll_al), nb_seqs, of_al, ml_al, SeqTables{FseTable{ll_al, ll_e}, FseTable{of_al, of_e}, FseTable{ml_al, ml_e}}, lits, lits_left, r1, r2, r3, out, rem_blk, rem_exp, win_size)
 
-# =============================================================================
-# 12. Block and Frame decoder (decode)
-# =============================================================================
-
 type FrameState is Type:
   FrameState{
     huff: Maybe<&1, HuffTable>,
@@ -1818,7 +1757,6 @@ def blocks_loop(fuel: Nat, +max_blk: U32, +win_size: U32, st: BlockLoopState) ->
     case 1n+p BlCont{bs, fs}:
       blocks_loop(p, max_blk, win_size, blk_step_hdr(le24(bs), fs, max_blk, win_size))
 
-# Frame header parsing
 type FrameHdr is Data:
   FrameHdr{
     rest: W.Bytes,
@@ -1910,7 +1848,6 @@ def parse_frame_hdr(bs: W.Bytes) -> W.R(FrameHdr):
       dict_ok = U32.is_zero((fhd .&. 3 : U32))
       parse_fhd_chk(unused_ok && reserved_ok, dict_ok, fcs_flag, single, has_cksum, rest)
 
-# Frame checksum & FCS verification
 type FrameOut is Data:
   FrameOut{rest: W.Bytes, bytes: W.Bytes, rem_exp: U32}
 
@@ -1960,7 +1897,6 @@ def frame_after_hdr_chk(ok: Bool, +rest: W.Bytes, +win_size: U32, fcs: Maybe<&2,
     case False{}: W.fail(FrameOut, "ZSTD Frame_Content_Size exceeds expected page size")
     case True{}:
       max_blk = U32.min(win_size, 131072)
-      # Each block header is at least 3 bytes, so count(rest)+1 is a strict upper bound.
       bfuel = U32.to_nat((W.count(U32, rest) + 1 : U32))
       init_fs = {FrameState{None{}, None{}, None{}, None{}, 1, 4, 8, out_empty(), rem_exp} : FrameState}
       frame_after_blocks(blocks_loop(bfuel, max_blk, win_size, BlCont{rest, init_fs}), fcs, has_cksum)
@@ -1974,7 +1910,6 @@ def frame_after_hdr(r: W.R(FrameHdr), +rem_exp: U32) -> W.R(FrameOut):
 def decode_zstd_frame(bs: W.Bytes, rem_exp: U32) -> W.R(FrameOut):
   frame_after_hdr(parse_frame_hdr(bs), rem_exp)
 
-# Top-level concatenated frames loop (standard + skippable frames)
 type FramesState is Type:
   FsDone{res: W.R(W.Bytes)}
   FsCont{bs: W.Bytes, acc_rev: W.Bytes, rem_exp: U32}
@@ -2036,14 +1971,6 @@ def decode(+expected: U32, bytes: W.Bytes) -> W.R(W.Bytes):
       fuel = U32.to_nat((W.count(U32, all) + 1 : U32))
       frames_loop(fuel, FsCont{all, Nil{}, expected})
 
-
-
-
-
-# =============================================================================
-# 13. Forward LSB-first BitWriter and FSE Compression Table (FseCTable)
-# =============================================================================
-
 type BitWriter is Data:
   BitWriter{rev: W.Bytes, buf: U32, bits: U32}
 
@@ -2085,7 +2012,6 @@ def bw_finish_tail(bw: BitWriter) -> W.Bytes:
 def bw_finish(bw: BitWriter) -> W.Bytes:
   bw_finish_tail(bw_write_small(bw, 1, 1))
 
-# FSE Compression Table built directly from (al, probs) matching our DTable.
 type FseCTable is Type:
   FseCTable{al: U32, sym_info: Array<U32>, sym_states: Array<U32>}
 
@@ -2194,10 +2120,6 @@ def fse_ct_enc_info(+al: U32, ir: Array<U32> & U32, sym_states: Array<U32>, targ
 def fse_ct_encode(ct: FseCTable, sym: U32, target: U32) -> FseEncOut:
   FseCTable{al, sym_info, sym_states} = ct
   fse_ct_enc_info(al, sym_info[sym], sym_states, target)
-
-# =============================================================================
-# 14. Inverse LL / ML / OF code mappers and Sequence stream encoder
-# =============================================================================
 
 type EncCode is Data:
   EncCode{code: U32, extra: U32, nb: U32}
@@ -2369,10 +2291,6 @@ def encode_sequences_stream(seqs_rev: List<&2, EncSeq>, cts: SeqCTables) -> (Seq
     case EncSeq{lit_len, off_val, match_len} <> tail c:
       seq_enc_first(encode_ll(lit_len), encode_ml(match_len), encode_of(off_val), tail, c)
 
-# =============================================================================
-# 15. LZ77 Hash-Table Matcher, Block Encoder, and Frame Encoder (encode)
-# =============================================================================
-
 def all_same_go(bs: W.Bytes, ok: Bool, +target: U32) -> Bool:
   match bs ok:
     case _ False{}: False{}
@@ -2471,7 +2389,6 @@ def enc_rep_go(is_zero: Bool, +dist: U32, +r1: U32, +r2: U32, r3: U32) -> EncRep
 def encode_rep_offset(lit_len: U32, dist: U32, r1: U32, r2: U32, r3: U32) -> EncRep:
   enc_rep_go(U32.is_zero(lit_len), dist, r1, r2, r3)
 
-# LZ77 block scanner
 type LzState is Type:
   LzDone{lits_rev: W.Bytes, lit_len: U32, seqs_rev: List<&2, EncSeq>, nb_seqs: U32, r1: U32, r2: U32, r3: U32}
   LzCont{buf: Array<U32>, ht: Array<U32>, pos: U32, anchor: U32, r1: U32, r2: U32, r3: U32, lits_rev: W.Bytes, lit_len: U32, seqs_rev: List<&2, EncSeq>, nb_seqs: U32}
@@ -2563,7 +2480,6 @@ def lz_loop(fuel: Nat, +n: U32, st: LzState) -> LzState:
     case 1n+p LzCont{buf, ht, +pos, anchor, r1, r2, r3, lits_rev, lit_sum, seqs_rev, nb_seqs}:
       lz_loop(p, n, lz_step_chk(U32.is_le((pos + 4 : U32), n), buf, ht, pos, n, anchor, r1, r2, r3, lits_rev, lit_sum, seqs_rev, nb_seqs))
 
-# Block section encoders
 def push_lit_hdr_hi(lt4096: Bool, ltype: U32, +len: U32, acc: W.Bytes) -> (W.Bytes & U32):
   match lt4096:
     case True{}:
@@ -2649,7 +2565,7 @@ def enc_blk_after_nb_hdr(nr: W.Bytes & U32, +seq_stream: W.Bytes, lit_sec: LitSe
   (nb_rev, nb_len) = nr
   LitSecOut{lit_rev, lit_len} = lit_sec
   +ss_len = W.count(U32, seq_stream)
-  # modes byte = 0x00 (Predefined LL/OF/ML)
+  # Sequence compression modes byte 0x00 selects predefined LL, OF, and ML tables.
   seq_sec_rev = rev_append(seq_stream, 0 <> nb_rev)
   +comp_size = (lit_len + nb_len + 1 + ss_len : U32)
   emit_comp_or_raw(U32.is_lt(comp_size, n), last_flag, n, chunk, comp_size, lit_rev, seq_sec_rev, cts, old_r1, old_r2, old_r3, new_r1, new_r2, new_r3, out_rev)
@@ -2688,7 +2604,6 @@ def enc_blk_check_rle(rle_val: Maybe<&2, U32>, last_flag: U32, +n: U32, chunk: W
 def encode_block(last_flag: U32, n: U32, +chunk: W.Bytes, cts: SeqCTables, r1: U32, r2: U32, r3: U32, out_rev: W.Bytes) -> EncBlockOut:
   enc_blk_check_rle(is_all_equal(chunk), last_flag, n, chunk, cts, r1, r2, r3, out_rev)
 
-# Multi-block loop
 type EncLoopState is Type:
   ElDone{out_rev: W.Bytes}
   ElCont{rem: W.Bytes, cts: SeqCTables, r1: U32, r2: U32, r3: U32, out_rev: W.Bytes}
@@ -2713,7 +2628,6 @@ def enc_blocks_loop(fuel: Nat, st: EncLoopState) -> W.Bytes:
     case 1n+p ElCont{rem, cts, r1, r2, r3, out_rev}:
       enc_blocks_loop(p, enc_loop_take(take_len_go(rem, 131072, Nil{}, 0), cts, r1, r2, r3, out_rev))
 
-# Frame header: Magic + Single_Segment=1 + Content_Checksum=1 + exact FCS
 def push_frame_hdr_hi(le65791: Bool, +total_len: U32, acc: W.Bytes) -> W.Bytes:
   match le65791:
     case True{}: push_le16((total_len - 256 : U32), 100 <> acc)
@@ -2725,14 +2639,14 @@ def push_frame_hdr_go(le255: Bool, +total_len: U32, acc: W.Bytes) -> W.Bytes:
     case False{}: push_frame_hdr_hi(U32.is_le(total_len, 65791), total_len, acc)
 
 def push_frame_hdr(+total_len: U32) -> W.Bytes:
-  # Magic 0xFD2FB528 in LE: 0x28, 0xB5, 0x2F, 0xFD
+  # RFC 8878 ZSTD frame magic 0xFD2FB528 in little-endian byte order.
   magic_rev = push_le32(4247762216, Nil{})
   push_frame_hdr_go(U32.is_le(total_len, 255), total_len, magic_rev)
 
 def encode_body(total_len: U32, bytes: W.Bytes, cksum: U32, hdr_rev: W.Bytes) -> W.Bytes:
   match total_len:
     case 0:
-      # Single empty last Raw block: 0x01, 0x00, 0x00 + checksum
+      # RFC 8878 empty final raw block header (0x01, 0x00, 0x00) followed by XXH64 low-32 checksum.
       List.reverse(&2, U32, push_le32(cksum, push_le24(1, hdr_rev)))
     case +n:
       ll_ct = build_fse_ctable(6, predef_ll_probs())

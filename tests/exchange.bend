@@ -56,13 +56,11 @@ def check_table_helpers_pair(+base: String, pair: Arrow.Stream & List<&2, T.Colu
   do IO<Unit>:
     expect(check_sample_cols(cols), "Arrow.schema returned wrong columns")
     expect(check_sample_table(unwrapped), "Arrow.from_table/to_table altered table")
-    # Arrow.write_table / Arrow.read_table
     IO.try(Unit, Arrow.write_table(unwrapped, arrow_tbl_path))
     arrow_dup : Result<&1, &1, U32 & String, Unit> <- Arrow.write_table(unwrapped, arrow_tbl_path)
     existing(arrow_dup)
     arrow_back : T.Table <- IO.try(T.Table, Arrow.read_table(arrow_tbl_path))
     expect(check_sample_table(arrow_back), "Arrow.write_table/read_table altered table")
-    # Parquet.write_table / Parquet.read_table (non-empty and 0-row round-trip)
     IO.try(Unit, Parquet.write_table(unwrapped, pq_tbl_path))
     pq_back : T.Table <- IO.try(T.Table, Parquet.read_table(pq_tbl_path))
     expect(check_sample_table(pq_back), "Parquet.write_table/read_table altered table")
@@ -138,7 +136,6 @@ def check_parquet_streaming(+base: String) -> IO(Unit):
     IO.try(Unit, Parquet.finish_writer(w4))
     r0 : Parquet.FileReader <- IO.try(Parquet.FileReader, Parquet.open_reader(pq_path))
     r1 : Parquet.FileReader <- check_rg_count(Parquet.row_group_count(r0), 3)
-    # Read row groups out of order (2, 0, 1) without materializing the rest.
     p2 : Parquet.FileReader & T.Table <- IO.try(Parquet.FileReader & T.Table, Parquet.read_row_group(r1, 2))
     r2 : Parquet.FileReader <- check_rg_pair(p2, 3, "rg2")
     p0 : Parquet.FileReader & T.Table <- IO.try(Parquet.FileReader & T.Table, Parquet.read_row_group(r2, 0))

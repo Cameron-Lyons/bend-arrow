@@ -350,8 +350,6 @@ def query_in(sql: String, env: List<&2, SQL.Entry>) -> IO(T.Table):
   IO.try(T.Table, IO.pure(Result<&1, &1, U32 & String, T.Table>, SQL.query(sql, env)))
 
 def reals_env() -> List<&2, SQL.Entry>:
-  # FLOAT bits: -Inf=0xFF800000, +Inf=0x7F800000, qNaN=0x7FC00000.
-  # DOUBLE hi/lo: -Inf=(0xFFF00000,0), -0.0=(0x80000000,0), +0.0=(0,0), +Inf=(0x7FF00000,0), qNaN=(0x7FF80000,0).
   f_ninf : T.Cell = T.Float{float_from_bits(4286578688)}
   f_pinf : T.Cell = T.Float{float_from_bits(2139095040)}
   +f_nan : T.Cell = T.Float{float_from_bits(2143289344)}
@@ -384,7 +382,6 @@ def check_nan_order(+env: List<&2, SQL.Entry>) -> IO(Unit):
 
 def check_nan_filter(+env: List<&2, SQL.Entry>) -> IO(Unit):
   do IO<Unit>:
-    # Total-order WHERE: NaN > +Inf > finite; NULL never matches comparison predicates.
     f_gt : T.Table <- query_in("SELECT id FROM reals WHERE f > 1.0 ORDER BY id", env)
     assert(ordered_ids(f_gt, [1, 5, 7]), "FLOAT WHERE > 1.0 did not match +Inf and NaN")
     f_le : T.Table <- query_in("SELECT id FROM reals WHERE f <= 1.0 ORDER BY id", env)
@@ -650,26 +647,20 @@ def two_coupons_eq(t: T.Table) -> Bool:
 def check_joins() -> IO(Unit):
   +env = sql_env()
   do IO<Unit>:
-    # INNER JOIN & bare JOIN + qualified columns + alias
     j1 : T.Table <- query_in("SELECT u.id, o.amt FROM users u INNER JOIN orders o ON u.id = o.uid ORDER BY u.id ASC, o.amt ASC", env)
     assert(pair_rows_eq(table_rows(j1), [PairU32{1, 50}, PairU32{1, 100}, PairU32{2, 200}, PairU32{3, 25}]), "INNER JOIN result mismatch")
     j2 : T.Table <- query_in("SELECT users.id, orders.amt FROM users JOIN orders ON users.id = orders.uid WHERE orders.amt >= 100 ORDER BY users.id ASC", env)
     assert(pair_rows_eq(table_rows(j2), [PairU32{1, 100}, PairU32{2, 200}]), "bare JOIN + WHERE result mismatch")
-    # LEFT [OUTER] JOIN with NULL-padding for Dave (id=4, no orders)
     l1 : T.Table <- query_in("SELECT u.name, o.amt FROM users u LEFT JOIN orders o ON u.id = o.uid WHERE u.id = 4", env)
     assert(single_str_null(l1, "Dave"), "LEFT JOIN NULL-padding failed")
     l2 : T.Table <- query_in("SELECT u.id FROM users u LEFT OUTER JOIN orders o ON u.id = o.uid WHERE o.id IS NULL ORDER BY u.id", env)
     assert(ordered_ids(l2, [4]), "LEFT OUTER JOIN anti-join failed")
-    # Chained 3-way JOIN (INNER + LEFT)
     c3 : T.Table <- query_in("SELECT o.id, c.code FROM users u INNER JOIN orders o ON u.id = o.uid LEFT JOIN coupons c ON o.cid = c.id WHERE u.id = 1 ORDER BY o.id ASC", env)
     assert(id_str_rows_eq(table_rows(c3), [PairIdStr{10, Some{"SAVE10"}}, PairIdStr{11, None{}}]), "chained 3-way JOIN failed")
-    # Self-join with aliases
     sj : T.Table <- query_in("SELECT e.id, m.name FROM users e LEFT JOIN users m ON e.mgr = m.id ORDER BY e.id ASC", env)
     assert(id_str_rows_eq(table_rows(sj), [PairIdStr{1, None{}}, PairIdStr{2, Some{"Alice"}}, PairIdStr{3, Some{"Alice"}}, PairIdStr{4, Some{"Bob"}}]), "self-join with aliases failed")
-    # Table-qualified wildcard alias.*
     ws : T.Table <- query_in("SELECT c.* FROM coupons c ORDER BY c.id ASC", env)
     assert(two_coupons_eq(ws), "table.* projection failed")
-    # Ambiguity rejection & missing ON rejection
     assert(fails_in("SELECT id FROM users JOIN orders ON users.id = orders.uid", env), "ambiguous unqualified column in JOIN was accepted")
     assert(fails_in("SELECT * FROM users JOIN orders", env), "JOIN without ON was accepted")
     assert(fails_in("SELECT * FROM users u JOIN orders u ON u.id = u.uid", env), "duplicate table alias ambiguity was accepted")
@@ -677,27 +668,21 @@ def check_joins() -> IO(Unit):
 def check_having() -> IO(Unit):
   +env = sql_env()
   do IO<Unit>:
-    # GROUP BY + HAVING aggregate
     h1 : T.Table <- query_in("SELECT u.dept, sum(o.amt) AS total FROM users u JOIN orders o ON u.id = o.uid GROUP BY u.dept HAVING sum(o.amt) >= 100", env)
     assert(single_str_u32(h1, "eng", 350), "JOIN + GROUP BY + HAVING SUM failed")
-    # HAVING COUNT(*) > 1
     h2 : T.Table <- query_in("SELECT o.uid, count(*) AS cnt FROM orders o GROUP BY o.uid HAVING count(*) > 1", env)
     assert(pair_rows_eq(table_rows(h2), [PairU32{1, 2}]), "HAVING COUNT(*) > 1 failed")
-    # HAVING referencing SELECT alias
     h3 : T.Table <- query_in("SELECT o.uid, count(*) AS cnt FROM orders o GROUP BY o.uid HAVING cnt = 2", env)
     assert(pair_rows_eq(table_rows(h3), [PairU32{1, 2}]), "HAVING with SELECT alias failed")
-    # Ungrouped aggregate HAVING
     h4 : T.Table <- query_in("SELECT count(*) FROM orders HAVING count(*) > 10", env)
     assert(List.is_empty(&2, List<&2, T.Cell>, table_rows(h4)), "ungrouped HAVING false should yield 0 rows")
     h5 : T.Table <- query_in("SELECT count(*) FROM orders HAVING count(*) = 4", env)
     assert(ordered_ids(h5, [4]), "ungrouped HAVING true failed")
-    # Invalid HAVING referencing ungrouped column
     assert(fails_in("SELECT dept, count(*) FROM users GROUP BY dept HAVING id > 1", env), "ungrouped column in HAVING was accepted")
 
 def check_ctes_and_subqueries() -> IO(Unit):
   +env = sql_env()
   do IO<Unit>:
-    # Single & chained CTEs + CTE column list + shadowing
     c1 : T.Table <- query_in("WITH big_orders AS (SELECT uid, amt FROM orders WHERE amt >= 100), eng_big AS (SELECT u.id, b.amt FROM users u JOIN big_orders b ON u.id = b.uid WHERE u.dept = 'eng') SELECT id, amt FROM eng_big ORDER BY id ASC", env)
     assert(pair_rows_eq(table_rows(c1), [PairU32{1, 100}, PairU32{2, 200}]), "chained CTEs failed")
     c2 : T.Table <- query_in("WITH renamed(k, label) AS (SELECT id, code FROM coupons) SELECT label FROM renamed WHERE k = 1", env)
@@ -706,10 +691,8 @@ def check_ctes_and_subqueries() -> IO(Unit):
     assert(ordered_ids(c3, [99]), "CTE shadowing base table failed")
     assert(fails_in("WITH a AS (SELECT 1), a AS (SELECT 2) SELECT * FROM a", env), "duplicate CTE name accepted")
     assert(fails_in("WITH a(x, y) AS (SELECT 1) SELECT * FROM a", env), "CTE column count mismatch accepted")
-    # Derived tables
     dt : T.Table <- query_in("SELECT s.uid, s.tot FROM (SELECT uid, sum(amt) AS tot FROM orders GROUP BY uid) AS s WHERE s.tot >= 150 ORDER BY s.uid ASC", env)
     assert(pair_rows_eq(table_rows(dt), [PairU32{1, 150}, PairU32{2, 200}]), "derived table in FROM failed")
-    # [NOT] IN (SELECT ...)
     in1 : T.Table <- query_in("SELECT id FROM users WHERE id IN (SELECT uid FROM orders WHERE amt >= 100) ORDER BY id ASC", env)
     assert(ordered_ids(in1, [1, 2]), "IN (SELECT ...) failed")
     in2 : T.Table <- query_in("SELECT id FROM users WHERE id NOT IN (SELECT uid FROM orders) ORDER BY id ASC", env)
@@ -718,7 +701,6 @@ def check_ctes_and_subqueries() -> IO(Unit):
     assert(List.is_empty(&2, List<&2, T.Cell>, table_rows(in3)), "IN (empty subquery) should be empty")
     in4 : T.Table <- query_in("SELECT id FROM users WHERE id NOT IN (SELECT x FROM empty_t) ORDER BY id ASC", env)
     assert(ordered_ids(in4, [1, 2, 3, 4]), "NOT IN (empty subquery) should keep all rows")
-    # [NOT] EXISTS (SELECT ...) — uncorrelated & correlated
     ex1 : T.Table <- query_in("SELECT id FROM users WHERE EXISTS (SELECT 1 FROM coupons) ORDER BY id ASC", env)
     assert(ordered_ids(ex1, [1, 2, 3, 4]), "uncorrelated EXISTS failed")
     ex2 : T.Table <- query_in("SELECT id FROM users WHERE EXISTS (SELECT 1 FROM empty_t)", env)
@@ -727,7 +709,6 @@ def check_ctes_and_subqueries() -> IO(Unit):
     assert(ordered_ids(ex3, [1, 2]), "correlated EXISTS failed")
     ex4 : T.Table <- query_in("SELECT u.id FROM users u WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.uid = u.id) ORDER BY u.id ASC", env)
     assert(ordered_ids(ex4, [4]), "correlated NOT EXISTS failed")
-    # Scalar subqueries in WHERE, SELECT, HAVING (uncorrelated + correlated + 0-row NULL + errors)
     sc1 : T.Table <- query_in("SELECT id FROM orders WHERE amt > (SELECT sum(amt) FROM orders WHERE uid = 3) ORDER BY id ASC", env)
     assert(ordered_ids(sc1, [10, 11, 12]), "scalar subquery in WHERE failed")
     sc2 : T.Table <- query_in("SELECT (SELECT x FROM empty_t) AS v", env)
@@ -742,14 +723,12 @@ def check_ctes_and_subqueries() -> IO(Unit):
 def check_expressions_and_predicates() -> IO(Unit):
   +env = sql_env()
   do IO<Unit>:
-    # Searched & simple CASE WHEN ... THEN ... [ELSE ...] END
     cs1 : T.Table <- query_in("SELECT id, CASE WHEN amt >= 150 THEN 'hi' WHEN amt >= 50 THEN 'mid' ELSE 'lo' END AS tier FROM orders ORDER BY id ASC", env)
     assert(id_str_rows_eq(table_rows(cs1), [PairIdStr{10, Some{"mid"}}, PairIdStr{11, Some{"mid"}}, PairIdStr{12, Some{"hi"}}, PairIdStr{13, Some{"lo"}}]), "searched CASE failed")
     cs2 : T.Table <- query_in("SELECT id, CASE dept WHEN 'eng' THEN 'E' WHEN 'sales' THEN 'S' END AS d FROM users ORDER BY id ASC", env)
     assert(id_str_rows_eq(table_rows(cs2), [PairIdStr{1, Some{"E"}}, PairIdStr{2, Some{"E"}}, PairIdStr{3, Some{"S"}}, PairIdStr{4, None{}}]), "simple CASE without ELSE failed")
     cs3 : T.Table <- query_in("SELECT id FROM users WHERE CASE WHEN mgr IS NULL THEN true ELSE mgr = 1 END ORDER BY id ASC", env)
     assert(ordered_ids(cs3, [1, 2, 3]), "CASE inside WHERE failed")
-    # LIKE / NOT LIKE / ILIKE / NOT ILIKE + ESCAPE + NULL 3-valued logic
     lk1 : T.Table <- query_in("SELECT id FROM users WHERE name LIKE 'A%' OR name LIKE '_ob' ORDER BY id ASC", env)
     assert(ordered_ids(lk1, [1, 2]), "LIKE with % and _ failed")
     lk2 : T.Table <- query_in("SELECT id FROM users WHERE name ILIKE 'a%' OR name ILIKE '%OL' ORDER BY id ASC", env)
@@ -761,7 +740,6 @@ def check_expressions_and_predicates() -> IO(Unit):
     assert(fails_in("SELECT id FROM coupons WHERE code LIKE 'a!' ESCAPE '!'", env), "trailing ESCAPE char accepted")
     assert(fails_in("SELECT id FROM coupons WHERE code LIKE 'a' ESCAPE '!!'", env), "2-char ESCAPE accepted")
     assert(fails_in("SELECT id FROM users WHERE id LIKE '1%'", env), "LIKE on INTEGER accepted")
-    # IN (v1, v2, ...) / NOT IN (v1, v2, ...) including 3-valued NULL logic
     il1 : T.Table <- query_in("SELECT id FROM users WHERE id IN (1, 3) ORDER BY id ASC", env)
     assert(ordered_ids(il1, [1, 3]), "IN list failed")
     il2 : T.Table <- query_in("SELECT id FROM users WHERE id NOT IN (1, 3) ORDER BY id ASC", env)
@@ -770,7 +748,6 @@ def check_expressions_and_predicates() -> IO(Unit):
     assert(ordered_ids(il3, [1]), "1 IN (1, NULL) should match 1 only")
     il4 : T.Table <- query_in("SELECT id FROM users WHERE id NOT IN (1, NULL)", env)
     assert(List.is_empty(&2, List<&2, T.Cell>, table_rows(il4)), "NOT IN (1, NULL) must yield UNKNOWN/empty for all rows")
-    # BETWEEN / NOT BETWEEN + prefix NOT
     bt1 : T.Table <- query_in("SELECT id FROM orders WHERE amt BETWEEN 50 AND 150 ORDER BY id ASC", env)
     assert(ordered_ids(bt1, [10, 11]), "BETWEEN inclusive bounds failed")
     bt2 : T.Table <- query_in("SELECT id FROM orders WHERE amt NOT BETWEEN 50 AND 150 ORDER BY id ASC", env)

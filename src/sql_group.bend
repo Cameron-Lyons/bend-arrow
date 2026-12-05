@@ -109,7 +109,6 @@ def bind_having_fallback(res: L.Checked(E.BoundPredOut), hpred: P.Pred, out_scop
     case Done{E.BoundPredOut{+bp, sp2}}:
       P.expect(HavingBound, E.valid_bpred_keys(bp, allowed_keys), HavingBound{HavingGroup{bp}, sp2}, "column in HAVING must appear in GROUP BY or be used in an aggregate function")
     case Fail{err}:
-      # Fallback: allow referencing SELECT output aliases in HAVING (e.g. HAVING cnt > 1).
       bind_having_alias(E.bind_pred_scoped(hpred, out_scope, outer, Nil{}), orig_specs, err)
 
 def bind_having(having_opt: Maybe<&2, P.Pred>, scope: E.Scope, out_scope: E.Scope, +outer: Maybe<&2, E.Scope>, +specs: List<&2, E.AggSpec>, allowed_keys: List<&2, Nat>) -> L.Checked(HavingBound):

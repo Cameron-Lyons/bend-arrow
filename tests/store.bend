@@ -45,7 +45,6 @@ def empty_scan(r: F.Outcome(S.Scan)) -> Bool:
     case Done{SC.Scan{0, SC.BaseEmpty{}, Nil{}, False{}, _}}: True{}
     case _: False{}
 
-# Exercise every read boundary, including the middle of an escaped marker.
 def split_scan(+prefix: F.Bytes, +suffix: F.Bytes, +wanted: S.Id) -> F.Outcome(S.Scan):
   do Result<&1, &1, U32 & String, S.Scan>:
     first : S.Cursor <- S.scan(prefix, initial(), wanted)
@@ -63,8 +62,6 @@ def check_boundaries(suffix: F.Bytes, +reversed: F.Bytes, +wanted: S.Id) -> IO(U
         check_boundary(List.reverse(&2, U32, reversed), h <> rest, wanted)
         check_boundaries(rest, h <> reversed, wanted)
 
-# Every proper prefix of the next append must leave the prior commit intact;
-# a subsequent complete append must still be able to recover that revision.
 def check_interruptions(suffix: F.Bytes, +reversed: F.Bytes, +first: F.Bytes, +next: F.Bytes, +a: S.Id, +b: S.Id) -> IO(Unit):
   match suffix:
     case Nil{}: IO.pure(Unit, Unit{})
@@ -225,8 +222,6 @@ def check_scan() -> IO(Unit):
   +b : S.Id = SC.Id{30, 40}
   +first = S.record(0, a, [253])
   +second = S.record(1, b, [255])
-  # The competing writer's remaining bytes can follow a completed record.
-  # Separately, a mixed frame with a valid-looking header has a bad checksum.
   together = List.concat(&2, U32, [first, incomplete(S.record(1, a, [254])), second, [1, 253, 1, 254]])
   mixed = List.concat(&2, U32, [first, bad_checksum(second), S.record(1, b, [254])])
   do IO<Unit>:
@@ -269,8 +264,6 @@ def blocked_retry(step: DB.Step) -> Bool:
 
 def check_session(+path: String, nonce: S.Id) -> IO(Unit):
   +empty : C.Catalog = C.empty()
-  # The database path is a regular file. An append beneath it always fails
-  # before writing, leaving an explicit transaction available for retry.
   tx : DB.Session = DB.Session{Some{path ++ "/child"}, 0, empty, Some{DB.Transaction{empty, True{}, Nil{}}}}
   +pending : DB.Session = DB.Session{Some{path}, 0, empty, Some{DB.AwaitingCommit{empty, nonce, False{}, Nil{}}}}
   do IO<Unit>:
@@ -320,7 +313,6 @@ def append_raw_bytes(path: String, bs: F.Bytes) -> IO(Unit):
 
 def check_incremental_crash(+path: String) -> IO(Unit):
   do IO<Unit>:
-    # Simulate crash-truncated BDB4 WAL tail on disk, verify recovery & subsequent commits.
     append_raw_bytes(path, [255, 66, 68, 66, 52, 20, 0, 0, 0, 1, 2, 3, 4, 5, 6])
     +re : DB.Connection <- IO.try(DB.Connection, DB.open(path))
     c0 : T.Table <- IO.try(T.Table, DB.query(re, "SELECT count(*) FROM big"))
@@ -341,7 +333,6 @@ def check_incremental_wal(+path: String) -> IO(Unit):
     IO.try(Unit, DB.exec(db, "COMMIT"))
     +s0 : U32 <- file_len(path)
     assert(U32.is_ge(s0, 4000), "baseline table should exceed 4 KB")
-    # Small INSERT/UPDATE/DELETE commits must append O(delta) bytes, NOT full snapshot.
     IO.try(Unit, DB.exec(db, "INSERT INTO big VALUES (999, 'tiny')"))
     +s1 : U32 <- file_len(path)
     assert(U32.is_gt(s1, s0) && U32.is_lt((s1 - s0 : U32), 200), "incremental INSERT WAL frame was not O(delta)")

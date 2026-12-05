@@ -12,8 +12,6 @@ def delimiter(token: L.Token, key: L.Token) -> Bool:
     case L.Symbol{x} L.Symbol{y}: U32.is_eq(x, y)
     case _ _: False{}
 
-# Track parenthesis depth and CASE..END depth so top-level clause/comma/AS/cast
-# splits never tear apart subqueries, IN/VALUES lists, or CASE expressions.
 def next_pdepth(tok: L.Token, +pd: U32) -> U32:
   match tok:
     case L.Symbol{40}: U32.inc(pd)
@@ -51,7 +49,6 @@ def expect(-A: Type, ok: Bool, value: A, error: String) -> L.Checked(A):
     case True{}: Done{value}
     case False{}: L.error(A, error)
 
-# Extract balanced (...) content after consuming the opening '('.
 type TokPair is Data:
   TokPair{inner: L.Tokens, rest: L.Tokens}
 
@@ -76,7 +73,6 @@ def take_parens_go(tokens: L.Tokens, +depth: U32, acc: L.Tokens) -> L.Checked(To
 def take_parens(tokens: L.Tokens) -> L.Checked(TokPair):
   take_parens_go(tokens, 0, Nil{})
 
-# A typed SQL literal, including its display name when projected without an AS.
 type Literal is Data:
   Lit{cell: T.Cell, kind: String, label: String}
 
@@ -285,7 +281,6 @@ def literal(tokens: L.Tokens) -> L.Checked(Literal):
     case L.Keyword{+kw} <> Nil{}: keyword_literal(String.eq(kw, "TRUE"), kw)
     case _: bad_literal()
 
-# Normalize SQL type aliases to canonical Bend-Arrow column type names.
 def canonical_type(+kind: String) -> String:
   Bool.pick(String, String.eq(kind, "INT"), "INTEGER",
     Bool.pick(String, String.eq(kind, "UINT"), "UINTEGER",
@@ -296,8 +291,6 @@ def canonical_type(+kind: String) -> String:
 
 def target_numeric_kind(+kind: String) -> Bool:
   unsigned_kind(kind) || narrow_signed_kind(kind) || String.eq(kind, "FLOAT") || String.eq(kind, "DOUBLE")
-
-# --- Full SQL Expression & Predicate AST ---
 
 type ColName is Data:
   Unqualified{name: String}
@@ -350,8 +343,6 @@ type SelectItem is Data:
   SelectStar{}
   SelectTableStar{table: String}
   SelectProj{item: Item}
-
-# --- Cast & Numeric Literal Helpers ---
 
 def signed_or_real_lit(+kind: String, +whole: String, +negative: Bool, narrow: Bool) -> L.Checked(Literal):
   match narrow:
@@ -453,8 +444,6 @@ def is_escape_tok(tok: L.Token) -> Bool:
   match tok:
     case L.Name{s}: String.eq(String.to_upper(s), "ESCAPE")
     case _: False{}
-
-# --- Recursive-Descent Parser for Expressions & Predicates ---
 
 type ParseVal is Data:
   PVExpr{expr: Expr, rest: L.Tokens}
@@ -1030,8 +1019,6 @@ def parse_pred_prefix(+tokens: L.Tokens) -> L.Checked(ParseVal):
   +fuel : Nat = Nat.add(64n, List.length(&2, L.Token, tokens))
   parse_node(fuel, PMOr{}, tokens, dummy_expr(), Always{True{}}, Nil{}, Nil{}, False{}, False{})
 
-# --- Legacy & Catalog Compatibility Helpers ---
-
 def expression(tokens: L.Tokens) -> L.Checked(Expr):
   parse_expr_full(tokens)
 
@@ -1105,7 +1092,6 @@ def select_item(tokens: L.Tokens) -> L.Checked(SelectItem):
         it : Item <- item(ts)
         return SelectProj{it}
 
-# Split top-level comma-separated items (depth-aware for parens and CASE..END).
 def segments_go(tokens: L.Tokens, +current: L.Tokens, +acc: List<&2, L.Tokens>, +pd: U32, +cd: U32) -> List<&2, L.Tokens>:
   match tokens:
     case Nil{}: List.reverse(&2, L.Tokens, List.reverse(&2, L.Token, current) <> acc)

@@ -2,8 +2,6 @@ import Base
 import ./parquet_wire.bend as W
 import ./random_access_list.bend as Index
 
-# Keep the reversed output and a pointer into it at each 64-byte boundary.
-# A copy can then find its source with one lookup and at most 63 list steps.
 type Output is Data:
   Out{size: U32, checkpoints: Index.Index(W.Bytes), reversed: W.Bytes}
 
@@ -37,8 +35,6 @@ def window(bs: W.Bytes, n: U32, acc: W.Bytes) -> W.R(W.Bytes):
     case h <> t k: window(t, (k - 1 : U32), h <> acc)
     case Nil{} _: W.fail(W.Bytes, "truncated Snappy copy source")
 
-# An overlapping copy repeats the original source bytes. A Snappy command
-# emits at most 64 bytes, so its forward-ordered window is small.
 def replay(n: Nat, bytes: W.Bytes, +cycle: W.Bytes, out: Output) -> W.R(Output):
   match n:
     case 0n: Done{out}
@@ -150,7 +146,6 @@ def decode(+expected: U32, bytes: W.Bytes) -> W.R(W.Bytes):
     W.check(U32.is_eq(expected, W.parsed(U32, step)), "Snappy length differs from page size")
     commands(U32.to_nat(expected), expected, Done{(W.rest(U32, step), Out{0, Nil{}, Nil{}})})
 
-# Snappy compression with a 10-bit persistent hash trie (0x1e35a7bd hash).
 type MatchPos is Data:
   MatchPos{pos: U32, bytes: W.Bytes}
 

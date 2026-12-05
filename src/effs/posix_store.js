@@ -1,15 +1,20 @@
-// POSIX Store Effects (JS twin)
-// =============================
-// Node/Bun JS twin of src/effs/posix_store.c.
+const POSIX_STORE_EPERM = 1;
+const POSIX_STORE_EIO = 5;
+const POSIX_STORE_EBADF = 9;
+const POSIX_STORE_EINVAL = 22;
+
+const POSIX_STORE_LOCK_SH = 0;
+const POSIX_STORE_LOCK_EX = 1;
+const POSIX_STORE_LOCK_UN = 2;
 
 function posix_store_err(e) {
-  return io_fail(Math.abs(e && typeof e.errno === "number" ? e.errno : 5));
+  return io_fail(Math.abs(e && typeof e.errno === "number" ? e.errno : POSIX_STORE_EIO));
 }
 
 function posix_store_path(path) {
   const name = io_bytes(path);
   if (name.includes(0)) {
-    return { ok: false, code: 22 };
+    return { ok: false, code: POSIX_STORE_EINVAL };
   }
   return { ok: true, p: name.length > 0 ? Buffer.from(name) : "" };
 }
@@ -39,8 +44,8 @@ function posix_store_fsync_dir(path) {
     try {
       fs.fsyncSync(fd);
     } catch (e) {
-      const code = Math.abs(e && typeof e.errno === "number" ? e.errno : 5);
-      if (code !== 22 && code !== 1 && code !== 9) {
+      const code = Math.abs(e && typeof e.errno === "number" ? e.errno : POSIX_STORE_EIO);
+      if (code !== POSIX_STORE_EINVAL && code !== POSIX_STORE_EPERM && code !== POSIX_STORE_EBADF) {
         throw e;
       }
     }
@@ -88,7 +93,7 @@ function posix_store_unlink(path) {
 
 // In-process advisory lock state for JS hosts (no kernel flock in Node fs).
 // Tracks active locks by (dev:ino) key so concurrent async fibers in one JS
-// runtime serialize cleanly without deadlocking.
+// runtime serialize without deadlocking.
 const posix_store_locks = new Map();
 
 function posix_store_inode_key(fd) {
@@ -103,14 +108,14 @@ function posix_store_inode_key(fd) {
 function posix_store_flock_try(file, op, k) {
   const key = posix_store_inode_key(file);
   if (key === null) {
-    return io_tup(file, io_fail(9));
+    return io_tup(file, io_fail(POSIX_STORE_EBADF));
   }
   let entry = posix_store_locks.get(key);
   if (!entry) {
     entry = { ex: null, sh: new Set() };
     posix_store_locks.set(key, entry);
   }
-  if (op === 2) {
+  if (op === POSIX_STORE_LOCK_UN) {
     if (entry.ex === file) entry.ex = null;
     entry.sh.delete(file);
     if (entry.ex === null && entry.sh.size === 0) {
@@ -118,7 +123,7 @@ function posix_store_flock_try(file, op, k) {
     }
     return io_tup(file, posix_store_unit_done());
   }
-  if (op === 0) {
+  if (op === POSIX_STORE_LOCK_SH) {
     if (entry.ex !== null && entry.ex !== file) {
       io_park_on(undefined, false, k, () => posix_store_flock_try(file, op, k), performance.now() + 1);
       return undefined;
@@ -127,7 +132,7 @@ function posix_store_flock_try(file, op, k) {
     entry.sh.add(file);
     return io_tup(file, posix_store_unit_done());
   }
-  if (op === 1) {
+  if (op === POSIX_STORE_LOCK_EX) {
     const otherSh = entry.sh.size > (entry.sh.has(file) ? 1 : 0);
     if ((entry.ex !== null && entry.ex !== file) || otherSh) {
       io_park_on(undefined, false, k, () => posix_store_flock_try(file, op, k), performance.now() + 1);
@@ -137,7 +142,7 @@ function posix_store_flock_try(file, op, k) {
     entry.ex = file;
     return io_tup(file, posix_store_unit_done());
   }
-  return io_tup(file, io_fail(22));
+  return io_tup(file, io_fail(POSIX_STORE_EINVAL));
 }
 
 function posix_store_flock(file, op, k) {

@@ -89,8 +89,6 @@ def word(bs: Bytes, size: U32) -> R(U32):
     case 8: word8(bs)
     case _: fail(U32, "truncated or oversized integer")
 
-# FlatBuffers contain random-access offsets. Index metadata once so looking up
-# each field of a wide schema does not rescan all preceding fields.
 def Region() -> Data:
   B.Index
 
@@ -130,8 +128,8 @@ def indirect(+r: Region, +pos: U32) -> R(U32):
     check(U32.is_ge(delta, 4) && fits(size(r), pos, delta), "invalid relative pointer")
     return (pos + delta : U32)
 
-# Vtables can be shared and can precede or follow an object. The signed
-# displacement subtracts modulo 2^32; the resulting position is range checked.
+# FlatBuffers vtables may be shared and may precede or follow an object.
+# Subtract the signed displacement modulo 2^32 and range-check the result.
 type Object is Data:
   Object{region: Region, start: U32, vt: U32, vt_size: U32, obj_size: U32}
 

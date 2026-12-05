@@ -4,8 +4,6 @@ import ./sql_parse.bend as P
 import ./sql_values.bend as V
 import ./table.bend as T
 
-# --- Qualified Scope & Column Resolution ---
-
 type ScopeCol is Data:
   ScopeCol{qualifier: Maybe<&2, String>, column: T.Column}
 
@@ -100,8 +98,6 @@ def at(row: List<&2, T.Cell>, index: Nat) -> L.Checked(T.Cell):
     case Con{x, _} 0n: Done{x}
     case Con{_, t} 1n+n: at(t, n)
     case Nil{} _: L.error(T.Cell, "row is shorter than its schema")
-
-# --- 3-Valued SQL Truth & Comparisons ---
 
 type Tri is Data:
   TriTrue{}
@@ -273,8 +269,6 @@ def compare(a: T.Cell, b: T.Cell, op: P.Comparison) -> L.Checked(Bool):
     t : Tri <- compare3(a, b, op)
     return tri_is_true(t)
 
-# --- Linear-Space O(N*M) SQL LIKE / ILIKE Matcher (no exponential backtracking) ---
-
 type PatChar is Data:
   PLit{code: U32}
   PWild{}
@@ -390,8 +384,6 @@ def sql_like(+text: String, +pattern: String, esc_opt: Maybe<&2, String>, +ci: B
     esc : Maybe<&2, U32> <- parse_escape_char(esc_opt, ci)
     segs : List<&2, PatSeg> <- parse_like_go(p, Nil{}, Nil{}, esc, False{})
     return match_like_segs(segs, str_to_codes(t, Nil{}))
-
-# --- Bound Expression, Bound Predicate, and Shared Aggregate Specs ---
 
 type AggSpec is Data:
   AggCountRows{}
@@ -678,7 +670,6 @@ type BindMode is Data:
   BMCaseSimple{}
   BMInList{}
 
-# Unified fuel-bounded binder for Expr, Pred, CaseBranches, and InList.
 def bind_node(fuel: Nat, mode: BindMode, +expr: P.Expr, pred: P.Pred, brs: List<&2, P.CaseBranch>, es: List<&2, P.Expr>,
     +scope: Scope, +outer: Maybe<&2, Scope>, +specs: List<&2, AggSpec>, +kind_hint: String, +kind_hint2: String,
     b_acc: List<&2, BCaseBranch>, e_acc: List<&2, BExpr>) -> L.Checked(BindOut):
@@ -879,8 +870,6 @@ def bind_pred_scoped(p: P.Pred, scope: Scope, outer: Maybe<&2, Scope>, specs: Li
   do L.Checked<BoundPredOut>:
     o : BindOut <- bind_node(512n, BMPred{}, P.dummy_expr(), p, Nil{}, Nil{}, scope, outer, specs, "", "", Nil{}, Nil{})
     bo_pred(o)
-
-# --- Unified Fuel-Bounded Evaluator for BExpr & BPred ---
 
 type EvalOut is Data:
   EOCell{cell: T.Cell}
@@ -1140,8 +1129,6 @@ def eval_bpred(bp: BPred, row: List<&2, T.Cell>, outer_row: List<&2, T.Cell>, ag
     t : Tri <- eval_bpred_tri(bp, row, outer_row, aggs)
     return tri_is_true(t)
 
-# --- 128-bit Aggregate Accumulators (shared across ungrouped & grouped + HAVING) ---
-
 type SumState is Data:
   EmptySum{}
   Accum{a: U32, b: U32, c: U32, d: U32}
@@ -1259,8 +1246,6 @@ def fold_aggs(rows: T.Rows, accs: List<&2, AggAcc>) -> L.Checked(List<&2, T.Cell
         next : List<&2, AggAcc> <- step_aggs(accs, row)
         fold_aggs(rest, next)
 
-# --- GROUP BY / Aggregate Validation ---
-
 def nat_in_list(xs: List<&2, Nat>, +target: Nat) -> Bool:
   match xs:
     case Nil{}: False{}
@@ -1271,7 +1256,6 @@ def check_opt_bexpr(opt: Maybe<&2, BExpr>, check: BExpr -> Bool) -> Bool:
     case None{}: True{}
     case Some{e}: check(e)
 
-# Validate that every BAt{i} inside a bound expr/pred is in allowed_keys.
 type KeyMode is Data:
   KMExpr{}
   KMPred{}
@@ -1346,8 +1330,6 @@ def valid_bexpr_keys(be: BExpr, allowed: List<&2, Nat>) -> Bool:
 
 def valid_bpred_keys(bp: BPred, allowed: List<&2, Nat>) -> Bool:
   check_keys_node(512n, KMPred{}, BFixed{T.Null{}}, bp, Nil{}, Nil{}, allowed)
-
-# --- Select Projection & Binding ---
 
 type Output is Data:
   Out{source: BExpr, col: ScopeCol}
@@ -1453,8 +1435,6 @@ def project_rows_scoped(rows: T.Rows, +outputs: List<&2, Output>, +outer_row: Li
 
 def has_agg_specs(specs: List<&2, AggSpec>) -> Bool:
   Bool.not(List.is_empty(&2, AggSpec, specs))
-
-# --- Catalog Compatibility Helpers (used by catalog_rows.bend) ---
 
 def bind_item_scalar(it: P.Item, cols: List<&2, T.Column>) -> L.Checked(Output):
   do L.Checked<Output>:

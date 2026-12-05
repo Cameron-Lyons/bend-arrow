@@ -8,10 +8,6 @@ import ../src/parquet_write.bend as PqW
 import ../src/sql.bend as SQL
 import ../src/db.bend as DB
 
-# Lightweight benchmark suite measuring Parquet (Uncompressed/Snappy/GZIP/ZSTD),
-# Arrow IPC (Stream/File), SQL (CTE + JOIN + CASE + GROUP BY + HAVING), and
-# crash-safe incremental WAL commits (with POSIX fsync + flock) + VACUUM.
-
 def pure_try(-A: Type, r: F.Outcome(A)) -> IO(A):
   match r:
     case Done{x}: IO.pure(A, x)
