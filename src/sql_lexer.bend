@@ -29,7 +29,9 @@ def keywords() -> List<&2, String>:
   ["CREATE", "INSERT", "INTO", "TABLE", "TEMP", "TEMPORARY", "BEGIN", "COMMIT",
    "ROLLBACK", "GROUP", "ORDER", "BY", "ASC", "DESC", "SELECT", "FROM",
    "WHERE", "AS", "VALUES", "IS", "NOT", "NULL", "OR", "AND",
-   "TRUE", "FALSE"]
+   "TRUE", "FALSE", "JOIN", "INNER", "LEFT", "OUTER", "ON", "HAVING",
+   "WITH", "IN", "EXISTS", "CASE", "WHEN", "THEN", "ELSE", "END",
+   "LIKE", "ILIKE", "BETWEEN", "PRIMARY", "UNIQUE", "DEFAULT"]
 
 def command_word(+word: String) -> Bool:
   String.eq(word, "DROP") || String.eq(word, "UPDATE") || String.eq(word, "DELETE") || String.eq(word, "VACUUM")

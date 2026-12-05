@@ -44,6 +44,10 @@ def scalar_order(x: T.Cell, y: T.Cell) -> Cmp:
     case T.Boolean{a} T.Boolean{b}: Bool.cmp(a, b)
     case T.Utf8{a} T.Utf8{b}: String.order(a, b)
     case T.Bytes{a} T.Bytes{b}: byte_order(a, b)
+    case T.Date32{a} T.Date32{b}: U32.cmp(U32.xor(a, 2147483648), U32.xor(b, 2147483648))
+    case T.Timestamp{ah, al} T.Timestamp{bh, bl}: W.cmp_int(ah, al, bh, bl)
+    case T.Decimal128{a, b, c, d} T.Decimal128{w, x, y, z}:
+      wide_order(U32.xor(a, 2147483648), b, c, d, U32.xor(w, 2147483648), x, y, z)
     case _ _: EQ{}
 
 def directed(order: Cmp, descending: Bool) -> Cmp:
@@ -83,8 +87,6 @@ def row_keys(keys: List<&2, SortKey>, +row: List<&2, T.Cell>) -> L.Checked(Value
         tail : Values <- row_keys(rest, row)
         return KeyValue{cell, desc, tail}
 
-# Already ordered rows need no merge sort. A strictly reversed run can be
-# returned directly from the accumulator because it contains no ties.
 type InputOrder is Data:
   FirstKey{}
   Forward{}
@@ -132,42 +134,75 @@ def unkey(rows: List<&2, SortRow>) -> T.Rows:
   unkey_go(rows, Nil{})
 
 def sortable(+kind: String) -> Bool:
-  Maybe.is_some(&2, A.Physical, A.kind(kind)) || String.eq(kind, "HUGEINT") || String.eq(kind, "UHUGEINT") || String.eq(kind, "NULL")
+  Maybe.is_some(&2, A.Physical, A.kind(kind)) || String.eq(kind, "HUGEINT") || String.eq(kind, "UHUGEINT") || String.eq(kind, "NULL") || String.eq(kind, "DATE")
 
 def bind_ref(ref: E.ColumnRef, desc: Bool) -> L.Checked(SortKey):
   E.Ref{index, _, kind} = ref
   P.expect(SortKey, sortable(kind), SortKey{index, desc}, "unsupported sort key type")
 
-def bind(cols: List<&2, T.Column>, name: String, desc: Bool) -> L.Checked(SortKey):
+def bind_col(scope: E.Scope, col: P.ColName, desc: Bool) -> L.Checked(SortKey):
   do L.Checked<SortKey>:
-    ref : E.ColumnRef <- E.find(cols, name, 0n)
+    ref : E.ColumnRef <- E.find_in_scope(scope, col)
     bind_ref(ref, desc)
 
-def key(part: L.Tokens, cols: List<&2, T.Column>, grouping: Bool) -> L.Checked(SortKey):
-  match part grouping:
-    case L.Name{name} <> Nil{} _: bind(cols, name, False{})
-    case L.Name{name} <> L.Keyword{"ASC"} <> Nil{} False{}: bind(cols, name, False{})
-    case L.Name{name} <> L.Keyword{"DESC"} <> Nil{} False{}: bind(cols, name, True{})
-    case _ True{}: L.error(SortKey, "expected GROUP BY column")
-    case _ False{}: L.error(SortKey, "expected ORDER BY output_column [ASC|DESC]")
+def dir_from_kw_go(is_asc: Bool, kw: String) -> L.Checked(Bool):
+  match is_asc:
+    case True{}: Done{False{}}
+    case False{}: P.expect(Bool, String.eq(kw, "DESC"), True{}, "expected ORDER BY output_column [ASC|DESC]")
 
-def bind_keys(parts: List<&2, L.Tokens>, +cols: List<&2, T.Column>, +grouping: Bool) -> L.Checked(List<&2, SortKey>):
+def dir_from_kw(+kw: String) -> L.Checked(Bool):
+  dir_from_kw_go(String.eq(kw, "ASC"), kw)
+
+def key_dir(tail: L.Tokens, grouping: Bool) -> L.Checked(Bool):
+  match tail grouping:
+    case Nil{} _: Done{False{}}
+    case L.Keyword{kw} <> Nil{} False{}: dir_from_kw(kw)
+    case _ True{}: L.error(Bool, "expected GROUP BY column")
+    case _ False{}: L.error(Bool, "expected ORDER BY output_column [ASC|DESC]")
+
+def key_scoped(part: L.Tokens, scope: E.Scope, grouping: Bool) -> L.Checked(SortKey):
+  match part:
+    case L.Name{tbl} <> L.Symbol{46} <> L.Name{name} <> rest:
+      do L.Checked<SortKey>:
+        desc : Bool <- key_dir(rest, grouping)
+        bind_col(scope, P.Qualified{tbl, name}, desc)
+    case L.Name{name} <> rest:
+      do L.Checked<SortKey>:
+        desc : Bool <- key_dir(rest, grouping)
+        bind_col(scope, P.Unqualified{name}, desc)
+    case _:
+      match grouping:
+        case True{}: L.error(SortKey, "expected GROUP BY column")
+        case False{}: L.error(SortKey, "expected ORDER BY output_column [ASC|DESC]")
+
+def bind_keys_scoped(parts: List<&2, L.Tokens>, +scope: E.Scope, +grouping: Bool) -> L.Checked(List<&2, SortKey>):
   match parts:
     case Nil{}: Done{Nil{}}
     case part <> rest:
       do L.Checked<List<&2, SortKey>>:
-        head : SortKey <- key(part, cols, grouping)
-        tail : List<&2, SortKey> <- bind_keys(rest, cols, grouping)
+        head : SortKey <- key_scoped(part, scope, grouping)
+        tail : List<&2, SortKey> <- bind_keys_scoped(rest, scope, grouping)
         return head <> tail
 
-def keys(tokens: L.Tokens, cols: List<&2, T.Column>, grouping: Bool) -> L.Checked(List<&2, SortKey>):
+def check_by(ok: Bool, rest: L.Tokens, scope: E.Scope, grouping: Bool) -> L.Checked(List<&2, SortKey>):
+  match ok:
+    case True{}: bind_keys_scoped(P.segments(rest, Nil{}, Nil{}), scope, grouping)
+    case False{}: L.error(List<&2, SortKey>, "expected BY and column names")
+
+def keys_scoped(tokens: L.Tokens, scope: E.Scope, grouping: Bool) -> L.Checked(List<&2, SortKey>):
   match tokens:
-    case L.Keyword{"BY"} <> rest: bind_keys(P.segments(rest, Nil{}, Nil{}), cols, grouping)
+    case L.Keyword{kw} <> rest: check_by(String.eq(kw, "BY"), rest, scope, grouping)
     case _: L.error(List<&2, SortKey>, "expected BY and column names")
+
+def keys(tokens: L.Tokens, cols: List<&2, T.Column>, grouping: Bool) -> L.Checked(List<&2, SortKey>):
+  keys_scoped(tokens, E.scope_from_cols(cols, None{}), grouping)
+
+def apply_scoped(tokens: L.Tokens, +scope: E.Scope, rows: T.Rows) -> L.Checked(T.Table):
+  do L.Checked<T.Table>:
+    ks : List<&2, SortKey> <- keys_scoped(tokens, scope, False{})
+    ordered : List<&2, SortRow> <- sorted(rows, ks)
+    return T.Table{E.scope_columns(scope), unkey(ordered)}
 
 def apply(tokens: L.Tokens, table: T.Table) -> L.Checked(T.Table):
   T.Table{+cols, rows} = table
-  do L.Checked<T.Table>:
-    ks : List<&2, SortKey> <- keys(tokens, cols, False{})
-    ordered : List<&2, SortRow> <- sorted(rows, ks)
-    return T.Table{cols, unkey(ordered)}
+  apply_scoped(tokens, E.scope_from_cols(cols, None{}), rows)

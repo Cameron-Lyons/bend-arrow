@@ -469,6 +469,65 @@ def check_all_types(+base: String) -> IO(Unit):
     after_pq : T.Table <- IO.try(T.Table, Parquet.read_table(pq_path))
     assert_ok(tables_eq(before, after_pq), "all-types table changed across Parquet round-trip")
 
+def check_constraints_enforced(+db: DB.Connection) -> IO(Unit):
+  do IO<Unit>:
+    # Duplicate PK, NULL PK, NULL NOT NULL, duplicate UNIQUE all rejected with EINVAL
+    invalid_command(db, "INSERT INTO accounts(id, email) VALUES (1, 'dup@x')")
+    invalid_command(db, "INSERT INTO accounts(id, email) VALUES (NULL, 'nullpk@x')")
+    invalid_command(db, "INSERT INTO accounts(id, email) VALUES (99, NULL)")
+    invalid_command(db, "INSERT INTO accounts(id, email) VALUES (99, 'alice@x')")
+    invalid_command(db, "INSERT INTO accounts(id, email, code) VALUES (99, 'z@x', 100)")
+    invalid_command(db, "UPDATE accounts SET email = 'bob@x' WHERE id = 1")
+    invalid_command(db, "UPDATE accounts SET email = NULL WHERE id = 1")
+    invalid_command(db, "UPDATE accounts SET id = 2 WHERE id = 1")
+    # Composite PK & UNIQUE enforcement
+    invalid_command(db, "INSERT INTO pairs VALUES (1, 1, 'dup-pk')")
+    invalid_command(db, "INSERT INTO pairs VALUES (1, NULL, 'null-pk')")
+    invalid_command(db, "INSERT INTO pairs VALUES (9, 9, 'p1')")
+
+def check_constraints_and_defaults(+base: String) -> IO(Unit):
+  +db_path = base ++ ".constraints.benddb"
+  do IO<Unit>:
+    +db : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
+    # Reject malformed constraint definitions
+    invalid_command(db, "CREATE TABLE bad_pk(a INT PRIMARY KEY, b INT PRIMARY KEY)")
+    invalid_command(db, "CREATE TABLE bad_def(a INT DEFAULT 'oops')")
+    invalid_command(db, "CREATE TABLE bad_ref(a INT, UNIQUE (missing))")
+    # Valid table with PRIMARY KEY, NOT NULL, UNIQUE, DEFAULT
+    IO.try(Unit, DB.exec(db, "CREATE TABLE accounts(id INT PRIMARY KEY, email VARCHAR NOT NULL UNIQUE, role VARCHAR NOT NULL DEFAULT 'member', code INT UNIQUE)"))
+    # Column-list INSERT filling DEFAULT 'member' and NULL for code
+    IO.try(Unit, DB.exec(db, "INSERT INTO accounts(id, email) VALUES (1, 'alice@x'), (2, 'bob@x')"))
+    # Explicit DEFAULT keyword in VALUES and multiple NULLs allowed in UNIQUE column
+    IO.try(Unit, DB.exec(db, "INSERT INTO accounts VALUES (3, 'carol@x', DEFAULT, 100)"))
+    IO.try(Unit, DB.exec(db, "INSERT INTO accounts(id, email, code) SELECT 4, 'dave@x', 200"))
+    # Composite table-level PRIMARY KEY and UNIQUE
+    IO.try(Unit, DB.exec(db, "CREATE TABLE pairs(a INT, b INT, tag VARCHAR, PRIMARY KEY (a, b), UNIQUE (tag))"))
+    IO.try(Unit, DB.exec(db, "INSERT INTO pairs VALUES (1, 1, 'p1'), (1, 2, NULL), (2, 1, NULL)"))
+    counted(db, "SELECT count(*) FROM accounts WHERE role = 'member'", 4)
+    check_constraints_enforced(db)
+    # Statement-level swap on UNIQUE column + UPDATE SET col = DEFAULT
+    IO.try(Unit, DB.exec(db, "UPDATE accounts SET code = CASE WHEN code = 100 THEN 200 WHEN code = 200 THEN 100 ELSE code END"))
+    IO.try(Unit, DB.exec(db, "UPDATE accounts SET role = 'admin' WHERE id = 1"))
+    counted(db, "SELECT count(*) FROM accounts WHERE role = 'admin'", 1)
+    IO.try(Unit, DB.exec(db, "UPDATE accounts SET role = DEFAULT WHERE id = 1"))
+    counted(db, "SELECT count(*) FROM accounts WHERE role = 'member'", 4)
+    # Close & reopen: verify constraints + defaults persist through BDB4 WAL replay
+    IO.try(Unit, DB.close(db))
+    +re1 : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
+    check_constraints_enforced(re1)
+    IO.try(Unit, DB.exec(re1, "INSERT INTO accounts(id, email) VALUES (5, 'eve@x')"))
+    counted(re1, "SELECT count(*) FROM accounts WHERE role = 'member'", 5)
+    # VACUUM -> close & reopen: verify constraints + defaults persist through BDB5 compact checkpoint!
+    IO.try(Unit, DB.vacuum(re1))
+    IO.try(Unit, DB.close(re1))
+    +re2 : DB.Connection <- IO.try(DB.Connection, DB.open(db_path))
+    check_constraints_enforced(re2)
+    IO.try(Unit, DB.exec(re2, "INSERT INTO accounts(id, email) VALUES (6, 'frank@x')"))
+    counted(re2, "SELECT count(*) FROM accounts WHERE role = 'member'", 6)
+    # WITH CTE + JOIN + HAVING via DB.query
+    counted(re2, "WITH admins AS (SELECT id FROM accounts WHERE id <= 3) SELECT count(*) FROM accounts a JOIN admins x ON a.id = x.id", 3)
+    IO.try(Unit, DB.close(re2))
+
 def run(args: List<String>) -> IO(Unit):
   match args:
     case _ <> +path <> Nil{}:
@@ -478,6 +537,7 @@ def run(args: List<String>) -> IO(Unit):
         check_concurrent(path ++ ".conc")
         check_vacuum(path ++ ".vac")
         check_all_types(path)
+        check_constraints_and_defaults(path)
         check_memory()
         IO.print("Database sessions and persistence passed")
     case _: IO.die(Unit, 2, "Usage: database NEW_DATABASE_PATH")

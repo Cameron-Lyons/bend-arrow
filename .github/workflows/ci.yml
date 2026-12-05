@@ -14,9 +14,9 @@ concurrency:
 
 jobs:
   test:
-    name: Proofs, native, JS parity, and PyArrow interop
+    name: Proofs, native, fuzz, multi-process WAL, JS parity, and PyArrow interop
     runs-on: ubuntu-26.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,21 +47,44 @@ jobs:
           tar -xzf "$archive"
           echo "$PWD/bend/bin" >> "$GITHUB_PATH"
 
-      - name: Check termination proofs
+      - name: Check zero @unsafe and pure termination proofs
         env:
           BEND_NO_TELEMETRY: '1'
         run: |
-          bend package.bend --check-only
-          for f in src/*.bend; do
+          if grep -rn "@unsafe" src/ tests/ package.bend examples/; then
+            echo "Found forbidden @unsafe annotation" >&2
+            exit 1
+          fi
+          # All pure columnar, codec, SQL, catalog, WAL-framing, and fuzz modules must pass ALL PROOFS CHECK.
+          # Only posix_store (direct POSIX FFI) and its DB-connection dependents (store, db, arrow, parquet)
+          # carry foreign effects from src/effs/posix_store.{c,js}.
+          pure_count=0
+          for f in src/*.bend tests/fuzz.bend; do
+            case "$f" in
+              src/posix_store.bend|src/store.bend|src/db.bend|src/arrow.bend|src/parquet.bend)
+                continue
+                ;;
+            esac
             bend "$f" --check-only > /dev/null
+            pure_count=$((pure_count + 1))
           done
+          echo "Pure --check-only proofs passed: $pure_count modules"
+          test "$pure_count" -ge 34
+          # Verify root package.bend (including POSIX/DB modules) type-checks and compiles cleanly.
+          work=$(mktemp -d)
+          trap 'rm -rf "$work"' EXIT
+          bend package.bend -o "$work/package.mjs"
 
-      - name: Build and run native tests
+      - name: Build and run native tests, fuzz suite, and multi-process WAL test
         env:
           CC: clang-23
           BEND_NO_TELEMETRY: '1'
-        # Each Bend native compile needs most of the runner's memory.
-        run: make -j1 test
+        # Each Bend native compile needs most of the runner's memory; keep stack bounded at 8 MiB.
+        run: |
+          ulimit -s 8192
+          make -j1 test
+          make -j1 test-fuzz
+          make -j1 test-mp-wal
 
       - name: Verify Node .mjs codec parity
         env:
@@ -70,6 +93,7 @@ jobs:
         run: |
           command -v node >/dev/null || sudo apt-get install -y --no-install-recommends nodejs
           node --version
+          ulimit -s 8192
           make -j1 build/ipc-interop
           bend tests/ipc_interop.bend -o build/ipc-interop.mjs
           work=$(mktemp -d)
@@ -84,6 +108,7 @@ jobs:
             ./build/ipc-interop "$fmt" "$f" "$work/native-$count"
             node tests/ipc_interop.mjs build/ipc-interop.mjs "$fmt" "$f" "$work/js-$count"
             cmp "$work/native-$count.arrows" "$work/js-$count.arrows"
+            cmp "$work/native-$count.arrow" "$work/js-$count.arrow"
             cmp "$work/native-$count.parquet" "$work/js-$count.parquet"
             echo "Parity OK: $base"
             count=$((count + 1))

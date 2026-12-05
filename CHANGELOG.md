@@ -4,7 +4,34 @@ All notable changes to this project will be documented in this file.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
-Note: BendHub package versions use Bend 2's four-part format (`cameron-lyons-bend-arrow@0.2.0.0`).
+Note: BendHub package versions use Bend 2's four-part format (`cameron-lyons-bend-arrow@1.0.0.0`).
+
+## [1.0.0] - 2026-12-05
+
+### Added
+- **Parquet compression codecs — pure Bend read & write (`src/parquet_snappy.bend`, `src/parquet_gzip.bend`, `src/parquet_zstd.bend`, `src/parquet_read.bend`, `src/parquet_write.bend`, `src/parquet.bend`):**
+  - Added pure-Bend GZIP (RFC 1952 + DEFLATE RFC 1951), ZSTD (RFC 8878), and Snappy compression and decompression for Parquet data pages.
+  - Added `Parquet.Codec` (`Uncompressed{}`, `Snappy{}`, `Gzip{}`, `Zstd{}`), `Parquet.write_table_with(table, path, codec)`, and `Parquet.write_bytes_with(table, codec)`.
+- **Logical & nested Arrow/Parquet types (`src/table.bend`, `src/table_validate.bend`, `src/ipc_array.bend`, `src/ipc_read.bend`, `src/ipc_write.bend`, `src/parquet_dremel.bend`, `src/parquet_read.bend`, `src/parquet_write.bend`):**
+  - Added `DATE` (`Date32`), `TIMESTAMP` (`Second`/`Millisecond`/`Microsecond`/`Nanosecond`, optional timezone), `DECIMAL(precision, scale)` (`Decimal128`), `LIST<T>`, `STRUCT<...>`, and `MAP<K, V>` across `Table`, Arrow IPC, and Parquet (full Dremel repetition/definition level shredding and reassembly).
+- **Arrow IPC File format & streaming I/O (`src/arrow.bend`, `src/parquet.bend`, `src/ipc_read.bend`, `src/ipc_write.bend`, `src/parquet_read.bend`, `src/parquet_write.bend`):**
+  - Added Arrow IPC random-access File format (`.arrow`/`.feather`) via `Arrow.read_file_table`, `Arrow.write_file_table`, `Arrow.read_file`, and `Arrow.write_file`.
+  - Added incremental streaming writers and readers: `Arrow.open_writer`, `Arrow.open_file_writer`, `Arrow.write_batch`, `Arrow.finish_writer`, `Arrow.open_reader`, `Arrow.reader_schema`, `Arrow.next_batch`, `Arrow.close_reader`, plus `Parquet.open_writer`, `Parquet.write_row_group`, `Parquet.finish_writer`, `Parquet.open_reader`, `Parquet.row_group_count`, `Parquet.reader_schema`, `Parquet.read_row_group`, and `Parquet.close_reader`.
+- **Crash-safe incremental WAL `.benddb` with native POSIX durability (`src/posix_store.bend`, `src/effs/posix_store.{c,js}`, `src/store_codec.bend`, `src/store.bend`, `src/db.bend`):**
+  - Replaced shell-outs (`mv`/`rm`) with portable Linux/macOS POSIX FFI (`fsync`, `fsync_dir`, atomic `rename`, `unlink`, and non-blocking `flock` with backoff on `<path>.lock`) strictly isolated in `src/posix_store.bend` + `src/effs/posix_store.c`, paired with a Node/Bun JS twin in `src/effs/posix_store.js`.
+  - Split pure WAL/checkpoint framing into `src/store_codec.bend` (verified with `--check-only` `ALL PROOFS CHECK`).
+  - Added `BDB4` incremental WAL delta frames (`CREATE TABLE`, `DROP TABLE`, `INSERT`, `UPDATE`, `DELETE`) appending O(delta) bytes per transaction with `fsync` on every commit and `flock` serializing multi-process writers.
+  - Added `BDB5` compact checkpoints for `VACUUM` / `DB.vacuum` (acquires the lock, writes + `fsync`s a sibling temp file, atomically `rename`s it into place, and `fsync`s the parent directory) while preserving backwards-compatible loading of legacy `BDB1`/`BDB2`/`BDB3` files.
+- **Full SQL engine & schema constraints (`src/sql_lexer.bend`, `src/sql_parse.bend`, `src/sql_eval.bend`, `src/sql_where.bend`, `src/sql_order.bend`, `src/sql_group.bend`, `src/sql.bend`, `src/catalog_meta.bend`, `src/catalog_rows.bend`, `src/catalog.bend`):**
+  - Added `INNER JOIN` and `LEFT [OUTER] JOIN` (chained joins, self-joins, table aliases, qualified `table.col` / `alias.*`, ambiguity rejection, and `NULL`-padding on unmatched rows).
+  - Added `HAVING` filtering on grouped aggregates, non-recursive `WITH` CTEs (including column renaming and shadowing), derived tables (`FROM (SELECT ...) AS sub`), `[NOT] IN (SELECT ...)`, uncorrelated and correlated `[NOT] EXISTS (SELECT ...)` and scalar subqueries.
+  - Added searched and simple `CASE ... WHEN ... THEN ... [ELSE ...] END`, `[NOT] LIKE` and `[NOT] ILIKE` (with `%`, `_`, optional `ESCAPE`), `[NOT] IN (v1, v2, ...)`, `[NOT] BETWEEN a AND b`, and prefix `NOT`.
+  - Added `CREATE [TEMP] TABLE` constraints (`PRIMARY KEY`, composite `PRIMARY KEY`, `NOT NULL`, `UNIQUE`, composite `UNIQUE`, `DEFAULT <literal>`), column-list `INSERT INTO t(cols) ...`, `DEFAULT` keyword in `INSERT`/`UPDATE`, full constraint enforcement on `INSERT`/`UPDATE` with `EINVAL` on violation, and persistence of constraints/defaults across reopen and `VACUUM`.
+- **Adversarial fuzzing, multi-process concurrency test, benchmarks & CI (`tests/fuzz.bend`, `tests/multiprocess_wal.bend`, `tests/benchmark.bend`, `Makefile`, `.github/workflows/ci.yml`):**
+  - Added deterministic pure fuzz/property suite (`tests/fuzz.bend`, passes `--check-only` `ALL PROOFS CHECK`) exercising Snappy/GZIP/ZSTD, Arrow IPC stream+file, Parquet/Thrift/Dremel, SQL lexer/parser/query, and `store_codec` WAL decoding.
+  - Added real multi-process OS concurrent WAL writer test (`tests/multiprocess_wal.bend`) spawning separate OS processes contending on the same `.benddb` via `flock` with zero lost commits or corruption.
+  - Added benchmark harness (`tests/benchmark.bend`) measuring Parquet codecs, Arrow IPC stream/file, SQL join/aggregation queries, and `BDB4` WAL `fsync` commit / `VACUUM` throughput.
+  - Updated CI to verify zero `@unsafe` repo-wide, `--check-only` (`ALL PROOFS CHECK`) across all 33 pure `src/*.bend` modules plus `tests/fuzz.bend`, `ulimit -s 8192` native test + fuzz + multi-process WAL suites, Node `.mjs` parity, and PyArrow interoperability.
 
 ## [0.2.0] - 2026-12-05
 

@@ -1,464 +1,427 @@
 import Base
 import ./file_bytes.bend as F
-import ./arrow_layout.bend as L
-import ./ipc_write.bend as Writer
-import ./ipc_read.bend as Reader
+import ./posix_store.bend as PS
+import ./store_codec.bend as SC
+import ./catalog_meta.bend as CM
 import ./table.bend as T
 import ./sql.bend as SQL
 
+# Crash-safe transactional .benddb storage backed by native POSIX fsync(2),
+# flock(2) on <path>.lock, atomic rename(2), unlink(2), and directory fsync.
+# All pure framing, delta encoding, and WAL replay live in src/store_codec.bend.
+
 def Entries() -> Data:
-  List<&2, SQL.Entry>
+  SC.Entries
 
-type Snapshot is Data:
-  Snapshot{revision: U32, entries: Entries}
+def Snapshot() -> Data:
+  SC.Snapshot
 
-def pack(entries: Entries) -> F.Outcome(List<&2, List<&2, T.Cell>>):
-  match entries:
-    case Nil{}: Done{Nil{}}
-    case SQL.Entry{name, t} <> tail:
-      do Result<&1, &1, U32 & String, List<&2, List<&2, T.Cell>>>:
-        blob : F.Bytes <- Writer.encode(t)
-        rest : List<&2, List<&2, T.Cell>> <- pack(tail)
-        return [T.Utf8{name}, T.Bytes{blob}] <> rest
+def Id() -> Data:
+  SC.Id
+
+def Scan() -> Data:
+  SC.Scan
+
+def Frame() -> Data:
+  SC.Frame
+
+def Cursor() -> Data:
+  SC.Cursor
 
 def serialize(entries: Entries) -> F.Outcome(F.Bytes):
-  do Result<&1, &1, U32 & String, F.Bytes>:
-    rows : List<&2, List<&2, T.Cell>> <- pack(entries)
-    Writer.encode(T.Table{[T.Column{"name", "VARCHAR"}, T.Column{"stream", "BLOB"}], rows})
+  SC.serialize(entries)
 
-def unpack(rows: List<&2, List<&2, T.Cell>>) -> F.Outcome(Entries):
-  match rows:
-    case Nil{}: Done{Nil{}}
-    case (T.Utf8{name} <> T.Bytes{blob} <> Nil{}) <> tail:
-      do Result<&1, &1, U32 & String, Entries>:
-        table : T.Table <- Reader.decode(blob)
-        rest : Entries <- unpack(tail)
-        return SQL.Entry{name, table} <> rest
-    case _: Fail{(T.err_inval(), "invalid Bend database catalog")}
+def scan(bytes: F.Bytes, cursor: SC.Cursor, wanted: SC.Id) -> F.Outcome(SC.Cursor):
+  SC.scan(bytes, cursor, wanted)
 
-# Each commit names the revision it was based on. Within an append-only file
-# the first complete record for that revision wins, even across connections.
-type Id is Data:
-  Id{high: U32, low: U32}
+def latest(cursor: SC.Cursor) -> F.Outcome(SC.Scan):
+  SC.latest(cursor)
 
-type Scan is Data:
-  Scan{revision: U32, payload: F.Bytes, accepted: Bool, recognized: Bool}
+def record(base: U32, nonce: SC.Id, payload: F.Bytes) -> F.Bytes:
+  SC.record(base, nonce, payload)
 
-# Length and FNV-1a cover the base revision, nonce and payload together. A
-# mixed or truncated frame is discarded before it can change the snapshot.
-type Digest is Data:
-  Digest{length: U32, hash: U32}
+def checkpoint(target_rev: U32, nonce: SC.Id, payload: F.Bytes) -> F.Bytes:
+  SC.checkpoint(target_rev, nonce, payload)
 
-def digest(bytes: F.Bytes, length: U32, hash: U32) -> Digest:
-  match bytes:
-    case Nil{}: Digest{length, hash}
-    case h <> t: digest(t, U32.inc(length), (U32.xor(hash, h) * 16777619 : U32))
+def delta_frame(base: U32, nonce: SC.Id, payload: F.Bytes) -> F.Bytes:
+  SC.delta_frame(base, nonce, payload)
 
-def matches(d: Digest, size: U32, checksum: U32) -> Bool:
-  Digest{n, h} = d
-  U32.is_eq(n, size) && U32.is_eq(h, checksum)
+def compact_checkpoint(target_rev: U32, nonce: SC.Id, payload: F.Bytes) -> F.Bytes:
+  SC.compact_checkpoint(target_rev, nonce, payload)
 
-def apply_record(body: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match body:
-    case a <> b <> c <> d <> e <> f <> g <> h <> i <> j <> k <> l <> payload:
-      Scan{+rev, prior, +seen, _} = old
-      Id{high, low} = wanted
-      mine = U32.is_eq(L.le32_word(e, f, g, h), high) && U32.is_eq(L.le32_word(i, j, k, l), low)
-      fresh = U32.is_eq(rev, L.le32_word(a, b, c, d))
-      Bool.pick(Scan, fresh, Scan{U32.inc(rev), payload, seen || mine, True{}}, Scan{rev, prior, seen, True{}})
-    case _: old
+# --- Advisory POSIX flock(2) on <path>.lock ---
 
-def apply_checkpoint(body: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match body:
-    case a <> b <> c <> d <> e <> f <> g <> h <> i <> j <> k <> l <> payload:
-      Scan{+rev, prior, +seen, _} = old
-      Id{high, low} = wanted
-      +target = L.le32_word(a, b, c, d)
-      mine = U32.is_eq(L.le32_word(e, f, g, h), high) && U32.is_eq(L.le32_word(i, j, k, l), low)
-      fresh = U32.is_zero(rev) && U32.is_ne(target, 0)
-      Bool.pick(Scan, fresh, Scan{target, payload, seen || mine, True{}}, Scan{rev, prior, seen, True{}})
-    case _: old
+def lock_path(path: String) -> String:
+  path ++ ".lock"
 
-def identified(s: Scan) -> Scan:
-  Scan{rev, payload, mine, _} = s
-  Scan{rev, payload, mine, True{}}
+def run_locked(-R: Type, pair: File & F.Outcome(Unit), action: Unit -> IO(R), on_err: (U32 & String) -> R) -> IO(R):
+  (lf, locked) = pair
+  match locked:
+    case Fail{err}:
+      do IO<R>:
+        File.close(lf)
+        return on_err(err)
+    case Done{_}:
+      do IO<R>:
+        res : R <- action(Unit{})
+        PS.unlock_and_close(lf)
+        return res
 
-def accept_v2(ok: Bool, body: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match ok:
-    case True{}: apply_record(body, old, wanted)
-    case False{}: identified(old)
+def open_write_lock(-R: Type, opened: F.Outcome(File), action: Unit -> IO(R), on_err: (U32 & String) -> R) -> IO(R):
+  match opened:
+    case Fail{err}: IO.pure(R, on_err(err))
+    case Done{lf}:
+      do IO<R>:
+        pair : File & F.Outcome(Unit) <- PS.flock_ex(lf)
+        run_locked(R, pair, action, on_err)
 
-def accept_v3(ok: Bool, body: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match ok:
-    case True{}: apply_checkpoint(body, old, wanted)
-    case False{}: identified(old)
+def with_write_lock(-R: Type, path: String, action: Unit -> IO(R), on_err: (U32 & String) -> R) -> IO(R):
+  do IO<R>:
+    opened : F.Outcome(File) <- File.open(lock_path(path), "a")
+    open_write_lock(R, opened, action, on_err)
 
-def accept_checked(is_v3: Bool, ok: Bool, body: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match is_v3:
-    case True{}: accept_v3(ok, body, old, wanted)
-    case False{}: accept_v2(ok, body, old, wanted)
+def run_read_locked(-R: Type, pair: File & F.Outcome(Unit), action: Unit -> IO(F.Outcome(R))) -> IO(F.Outcome(R)):
+  (lf, locked) = pair
+  match locked:
+    case Fail{err}:
+      do IO<F.Outcome(R)>:
+        File.close(lf)
+        return Fail{err}
+    case Done{_}:
+      do IO<F.Outcome(R)>:
+        res : F.Outcome(R) <- action(Unit{})
+        PS.unlock_and_close(lf)
+        return res
 
-def accept_v23(is_v3: Bool, rest: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match rest:
-    case a <> b <> c <> d <> e <> f <> g <> h <> +body:
-      ok = matches(digest(body, 0, 2166136261), L.le32_word(a, b, c, d), L.le32_word(e, f, g, h))
-      accept_checked(is_v3, ok, body, old, wanted)
-    case _: identified(old)
+# Readers take LOCK_SH when <path>.lock exists; if no lockfile exists (e.g. a
+# read-only directory or legacy .benddb), read directly since frames are
+# checksummed and checkpoints replace atomically via rename(2).
+def open_read_lock(-R: Type, opened: F.Outcome(File), action: Unit -> IO(F.Outcome(R))) -> IO(F.Outcome(R)):
+  match opened:
+    case Fail{_}: action(Unit{})
+    case Done{lf}:
+      do IO<F.Outcome(R)>:
+        pair : File & F.Outcome(Unit) <- PS.flock_sh(lf)
+        run_read_locked(R, pair, action)
 
-def accept_ver(is_v1: Bool, is_v2: Bool, is_v3: Bool, rest: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match is_v1 is_v2 is_v3:
-    case True{} _ _: apply_record(rest, identified(old), wanted)
-    case _ True{} _: accept_v23(False{}, rest, old, wanted)
-    case _ _ True{}: accept_v23(True{}, rest, old, wanted)
-    case _ _ _: old
+def with_read_lock(-R: Type, path: String, action: Unit -> IO(F.Outcome(R))) -> IO(F.Outcome(R)):
+  do IO<F.Outcome(R)>:
+    opened : F.Outcome(File) <- File.open(lock_path(path), "r")
+    open_read_lock(R, opened, action)
 
-def accept_magic(ok: Bool, +ver: U32, rest: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match ok:
-    case True{}: accept_ver(U32.is_eq(ver, 49), U32.is_eq(ver, 50), U32.is_eq(ver, 51), rest, old, wanted)
-    case False{}: old
+# --- Incremental File Scanner ---
 
-def accept(bytes: F.Bytes, old: Scan, wanted: Id) -> Scan:
-  match bytes:
-    case a <> b <> c <> ver <> rest:
-      accept_magic(U32.is_eq(a, 66) && U32.is_eq(b, 68) && U32.is_eq(c, 66), ver, rest, old, wanted)
-    case _: old
-
-type Frame is Data:
-  Start{}
-  Between{}
-  InFrame{reversed: F.Bytes}
-  Escaped{reversed: F.Bytes}
-
-# A start marker abandons the previous partial record. Between frames any
-# remaining suffix of an interrupted append is discarded.
-type Cursor is Data:
-  Cursor{frame: Frame, snapshot: Scan}
-
-def valid_version(+v: U32) -> Bool:
-  U32.is_eq(v, 49) || U32.is_eq(v, 50) || U32.is_eq(v, 51)
-
-def has_magic(bytes: F.Bytes) -> Bool:
-  match bytes:
-    case a <> b <> c <> v <> _: U32.is_eq(a, 66) && U32.is_eq(b, 68) && U32.is_eq(c, 66) && valid_version(v)
-    case _: False{}
-
-# Remember the file signature even when no complete commit has survived yet.
-def abandoned(frame: Frame, +prior: Scan) -> Scan:
-  match frame prior:
-    case _ Scan{_, _, _, True{}}: prior
-    case InFrame{acc} _: Bool.pick(Scan, has_magic(List.reverse(&2, U32, acc)), identified(prior), prior)
-    case Escaped{acc} _: Bool.pick(Scan, has_magic(List.reverse(&2, U32, acc)), identified(prior), prior)
-    case _ _: prior
-
-# Carry the frame and snapshot through each chunk. Allocate a cursor only
-# when handing the scan back to the file reader.
-def scan_bytes(bytes: F.Bytes, frame: Frame, prior: Scan, +wanted: Id) -> F.Outcome(Cursor):
-  match bytes frame:
-    case Nil{} f: Done{Cursor{f, prior}}
-    case 255 <> t f: scan_bytes(t, InFrame{Nil{}}, abandoned(f, prior), wanted)
-    case _ Start{}: Fail{(T.err_inval(), "unrecognized database file")}
-    case _ <> t Between{}: scan_bytes(t, Between{}, prior, wanted)
-    case +h <> t Escaped{acc}:
-      next = Bool.pick(Frame, U32.is_le(h, 2), InFrame{(253 + h : U32) <> acc}, Between{})
-      scan_bytes(t, next, prior, wanted)
-    case 253 <> t InFrame{acc}: scan_bytes(t, Escaped{acc}, prior, wanted)
-    case 254 <> t InFrame{acc}:
-      scan_bytes(t, Between{}, accept(List.reverse(&2, U32, acc), prior, wanted), wanted)
-    case h <> t InFrame{acc}: scan_bytes(t, InFrame{h <> acc}, prior, wanted)
-
-def scan(bytes: F.Bytes, cursor: Cursor, wanted: Id) -> F.Outcome(Cursor):
-  Cursor{frame, prior} = cursor
-  scan_bytes(bytes, frame, prior, wanted)
-
-def escape_rev(bytes: F.Bytes, acc: F.Bytes) -> F.Bytes:
-  match bytes:
-    case Nil{}: acc
-    case 253 <> tail: escape_rev(tail, 0 <> 253 <> acc)
-    case 254 <> tail: escape_rev(tail, 1 <> 253 <> acc)
-    case 255 <> tail: escape_rev(tail, 2 <> 253 <> acc)
-    case byte <> tail: escape_rev(tail, byte <> acc)
-
-def escape_and_digest(bytes: F.Bytes, length: U32, hash: U32, acc: F.Bytes) -> Digest & F.Bytes:
-  match bytes:
-    case Nil{}: (Digest{length, hash}, acc)
-    case 253 <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, 253) * 16777619 : U32), 0 <> 253 <> acc)
-    case 254 <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, 254) * 16777619 : U32), 1 <> 253 <> acc)
-    case 255 <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, 255) * 16777619 : U32), 2 <> 253 <> acc)
-    case +byte <> tail: escape_and_digest(tail, U32.inc(length), (U32.xor(hash, byte) * 16777619 : U32), byte <> acc)
-
-def finish_framed(version_byte: U32, result: Digest & F.Bytes) -> F.Bytes:
-  (Digest{n, h}, escaped_rev) = result
-  prefix_rev = escape_rev(L.u32(h), escape_rev(L.u32(n), version_byte <> 66 <> 68 <> 66 <> 255 <> Nil{}))
-  prefix = List.reverse(&2, U32, prefix_rev)
-  body_escaped = List.reverse(&2, U32, 254 <> escaped_rev)
-  List.append(&2, U32, prefix, body_escaped)
-
-def record(base: U32, nonce: Id, payload: F.Bytes) -> F.Bytes:
-  Id{hi, lo} = nonce
-  header_and_body = List.concat(&2, U32, [L.u32(base), L.u32(hi), L.u32(lo), payload])
-  finish_framed(50, escape_and_digest(header_and_body, 0, 2166136261, Nil{}))
-
-def checkpoint(target_rev: U32, nonce: Id, payload: F.Bytes) -> F.Bytes:
-  Id{hi, lo} = nonce
-  header_and_body = List.concat(&2, U32, [L.u32(target_rev), L.u32(hi), L.u32(lo), payload])
-  finish_framed(51, escape_and_digest(header_and_body, 0, 2166136261, Nil{}))
-
-def partial_header(prefix: F.Bytes) -> Bool:
-  match prefix:
-    case Nil{}: True{}
-    case a <> Nil{}: U32.is_eq(a, 66)
-    case a <> b <> Nil{}: U32.is_eq(a, 66) && U32.is_eq(b, 68)
-    case a <> b <> c <> Nil{}: U32.is_eq(a, 66) && U32.is_eq(b, 68) && U32.is_eq(c, 66)
-    case a <> b <> c <> v <> _: U32.is_eq(a, 66) && U32.is_eq(b, 68) && U32.is_eq(c, 66) && valid_version(v)
-
-def recognizable(f: Frame) -> Bool:
-  match f:
-    case Start{}: True{}
-    case InFrame{acc}: partial_header(List.reverse(&2, U32, acc))
-    case Escaped{acc}: partial_header(List.reverse(&2, U32, acc))
-    case Between{}: False{}
-
-def latest(cursor: Cursor) -> F.Outcome(Scan):
-  match cursor:
-    case Cursor{f, Scan{0, p, seen, False{}}}:
-      Bool.pick(F.Outcome(Scan), recognizable(f), Done{Scan{0, p, seen, False{}}}, Fail{(T.err_inval(), "unrecognized or damaged database")})
-    case Cursor{_, result}: Done{result}
-
-# Scan incrementally. Only the current record and the latest accepted snapshot
-# need to be kept, regardless of the total length of the append log.
-def scan_chunk(bytes: F.Outcome(F.Bytes), cursor: Cursor, wanted: Id) -> F.Outcome(Maybe<&2, Cursor>):
+def scan_chunk(bytes: F.Outcome(F.Bytes), cursor: SC.Cursor, wanted: SC.Id) -> F.Outcome(Maybe<&2, SC.Cursor>):
   match bytes:
     case Fail{err}: Fail{err}
     case Done{Nil{}}: Done{None{}}
     case Done{xs}:
-      do Result<&1, &1, U32 & String, Maybe<&2, Cursor>>:
-        next : Cursor <- scan(xs, cursor, wanted)
+      do Result<&1, &1, U32 & String, Maybe<&2, SC.Cursor>>:
+        next : SC.Cursor <- SC.scan(xs, cursor, wanted)
         return Some{next}
 
-def after_chunk(step: F.Outcome(Maybe<&2, Cursor>), file: File, cursor: Cursor, more: File -> Cursor -> IO(F.Outcome(Scan))) -> IO(F.Outcome(Scan)):
+def after_chunk(step: F.Outcome(Maybe<&2, SC.Cursor>), file: File, cursor: SC.Cursor, more: File -> SC.Cursor -> IO(F.Outcome(SC.Scan))) -> IO(F.Outcome(SC.Scan)):
   match step:
-    case Fail{err}: F.closed(Scan, (file, Fail{err}))
-    case Done{None{}}: F.closed(Scan, (file, latest(cursor)))
+    case Fail{err}: F.closed(SC.Scan, (file, Fail{err}))
+    case Done{None{}}: F.closed(SC.Scan, (file, SC.latest(cursor)))
     case Done{Some{next}}: more(file, next)
 
-def read_part(part: File & F.Outcome(F.Bytes), +cursor: Cursor, +wanted: Id, more: File -> Cursor -> IO(F.Outcome(Scan))) -> IO(F.Outcome(Scan)):
+def read_part(part: File & F.Outcome(F.Bytes), +cursor: SC.Cursor, +wanted: SC.Id, more: File -> SC.Cursor -> IO(F.Outcome(SC.Scan))) -> IO(F.Outcome(SC.Scan)):
   (file, bytes) = part
   after_chunk(scan_chunk(bytes, cursor, wanted), file, cursor, more)
 
-def read_next(fuel: Nat, file: File, cursor: Cursor, +wanted: Id) -> IO(F.Outcome(Scan)):
+def read_next(fuel: Nat, file: File, cursor: SC.Cursor, +wanted: SC.Id) -> IO(F.Outcome(SC.Scan)):
   match fuel:
-    case 0n: F.closed(Scan, (file, Fail{(T.err_overflow(), "database file exceeds scan limit")}))
+    case 0n: F.closed(SC.Scan, (file, Fail{(T.err_overflow(), "database file exceeds scan limit")}))
     case 1n+rest:
-      do IO<F.Outcome(Scan)>:
+      do IO<F.Outcome(SC.Scan)>:
         part : File & F.Outcome(F.Bytes) <- File.read_bytes(file, 32768)
         read_part(part, cursor, wanted, f => c => read_next(rest, f, c, wanted))
 
-def scan_sized(file: File, size: F.Outcome(U32), wanted: Id) -> IO(F.Outcome(Scan)):
+def scan_sized(file: File, size: F.Outcome(U32), wanted: SC.Id) -> IO(F.Outcome(SC.Scan)):
   match size:
-    case Fail{err}: F.closed(Scan, (file, Fail{err}))
-    case Done{n}: read_next(64n+U32.to_nat(n), file, Cursor{Start{}, Scan{0, Nil{}, False{}, False{}}}, wanted)
+    case Fail{err}: F.closed(SC.Scan, (file, Fail{err}))
+    case Done{n}: read_next(64n+U32.to_nat(n), file, SC.initial_cursor(), wanted)
 
-def scan_with_size(pair: File & F.Outcome(U32), wanted: Id) -> IO(F.Outcome(Scan)):
+def scan_with_size(pair: File & F.Outcome(U32), wanted: SC.Id) -> IO(F.Outcome(SC.Scan)):
   (file, size) = pair
   scan_sized(file, size, wanted)
 
-def scan_opened(opened: F.Outcome(File), wanted: Id) -> IO(F.Outcome(Scan)):
+def scan_opened(opened: F.Outcome(File), wanted: SC.Id) -> IO(F.Outcome(SC.Scan)):
   match opened:
-    case Fail{err}: IO.pure(F.Outcome(Scan), Fail{err})
+    case Fail{err}: IO.pure(F.Outcome(SC.Scan), Fail{err})
     case Done{file}:
-      do IO<F.Outcome(Scan)>:
+      do IO<F.Outcome(SC.Scan)>:
         pair : File & F.Outcome(U32) <- File.size(file)
         scan_with_size(pair, wanted)
 
-def scan_file(path: String, id: Id) -> IO(F.Outcome(Scan)):
-  do IO<F.Outcome(Scan)>:
+def scan_file_unlocked(path: String, id: SC.Id) -> IO(F.Outcome(SC.Scan)):
+  do IO<F.Outcome(SC.Scan)>:
     opened : F.Outcome(File) <- File.open(path, "r")
     scan_opened(opened, id)
 
-def unpack_catalog(t: T.Table) -> F.Outcome(Entries):
-  match t:
-    case T.Table{T.Column{"name", "VARCHAR"} <> T.Column{"stream", "BLOB"} <> Nil{}, rows}: unpack(rows)
-    case _: Fail{(T.err_inval(), "unexpected Bend database schema")}
+def scan_file(+path: String, id: SC.Id) -> IO(F.Outcome(SC.Scan)):
+  with_read_lock(SC.Scan, path, _ => scan_file_unlocked(path, id))
 
-def snapshot(s: Scan) -> F.Outcome(Snapshot):
-  match s:
-    case Scan{0, _, _, _}: Done{Snapshot{0, Nil{}}}
-    case Scan{rev, bytes, _, _}:
-      do Result<&1, &1, U32 & String, Snapshot>:
-        t : T.Table <- Reader.decode(bytes)
-        entries : Entries <- unpack_catalog(t)
-        return Snapshot{rev, entries}
+def materialize_result(r: F.Outcome(SC.Scan)) -> F.Outcome(SC.Loaded):
+  Result.bind(&1, &1, U32 & String, SC.Scan, SC.Loaded, r, SC.materialize)
 
-def loaded(r: F.Outcome(Scan)) -> F.Outcome(Snapshot):
-  Result.bind(&1, &1, U32 & String, Scan, Snapshot, r, snapshot)
+def snapshot_result(r: F.Outcome(SC.Scan)) -> F.Outcome(SC.Snapshot):
+  Result.bind(&1, &1, U32 & String, SC.Scan, SC.Snapshot, r, SC.snapshot)
 
-def load(path: String) -> IO(F.Outcome(Snapshot)):
-  do IO<F.Outcome(Snapshot)>:
-    r : F.Outcome(Scan) <- scan_file(path, Id{0, 0})
-    return loaded(r)
+def load_state(path: String) -> IO(F.Outcome(SC.Loaded)):
+  do IO<F.Outcome(SC.Loaded)>:
+    r : F.Outcome(SC.Scan) <- scan_file(path, SC.Id{0, 0})
+    return materialize_result(r)
+
+def load(path: String) -> IO(F.Outcome(SC.Snapshot)):
+  do IO<F.Outcome(SC.Snapshot)>:
+    r : F.Outcome(SC.Scan) <- scan_file(path, SC.Id{0, 0})
+    return snapshot_result(r)
+
+# --- Durable Transactional Commit (BDB4 Incremental WAL + BDB2 Legacy) ---
 
 type Commit is Type:
   Saved{}
   Conflict{}
   Unwritten{error: U32 & String}
-  Uncertain{nonce: Id, reason: String}
+  Uncertain{nonce: SC.Id, reason: String}
+
+def random_id(a: F.Outcome(U32), b: F.Outcome(U32)) -> F.Outcome(SC.Id):
+  do Result<&1, &1, U32 & String, SC.Id>:
+    x : U32 <- a
+    y : U32 <- b
+    return SC.Id{x, y}
 
 def absent(written: F.Outcome(Unit)) -> Commit:
   match written:
     case Fail{err}: Unwritten{err}
     case Done{_}: Unwritten{(T.err_io(), "database append was interrupted")}
 
-def verified(r: F.Outcome(Scan), written: F.Outcome(Unit), base: U32, id: Id) -> Commit:
+def verified(r: F.Outcome(SC.Scan), written: F.Outcome(Unit), base: U32, id: SC.Id) -> Commit:
   match r:
     case Fail{(_, message)}: Uncertain{id, message}
-    case Done{Scan{_, _, True{}, _}}: Saved{}
-    case Done{Scan{rev, _, False{}, _}}: Bool.pick(Commit, U32.is_eq(rev, base), absent(written), Conflict{})
+    case Done{SC.Scan{_, _, _, True{}, _}}: Saved{}
+    case Done{SC.Scan{rev, _, _, False{}, _}}: Bool.pick(Commit, U32.is_eq(rev, base), absent(written), Conflict{})
 
-def verify_again(r: F.Outcome(Scan), written: F.Outcome(Unit), path: String, base: U32, +id: Id) -> IO(Commit):
-  match r:
-    case Fail{_}:
+def sync_dir_if_first(is_first: Bool, path: String) -> IO(F.Outcome(Unit)):
+  match is_first:
+    case True{}: PS.sync_parent(path)
+    case False{}: IO.pure(F.Outcome(Unit), Done{Unit{}})
+
+def after_dir_sync(res: F.Outcome(Unit), id: SC.Id) -> Commit:
+  match res:
+    case Done{_}: Saved{}
+    case Fail{(_, msg)}: Uncertain{id, msg}
+
+def after_write(written: F.Outcome(Unit), +path: String, +base: U32, +id: SC.Id) -> IO(Commit):
+  match written:
+    case Done{_}:
       do IO<Commit>:
-        retry : F.Outcome(Scan) <- scan_file(path, id)
-        return verified(retry, written, base, id)
-    case ok: IO.pure(Commit, verified(ok, written, base, id))
+        ds : F.Outcome(Unit) <- sync_dir_if_first(U32.is_zero(base), path)
+        return after_dir_sync(ds, id)
+    case Fail{err}:
+      do IO<Commit>:
+        r : F.Outcome(SC.Scan) <- scan_file_unlocked(path, id)
+        return verified(r, Fail{err}, base, id)
 
-def verify_path(written: F.Outcome(Unit), +path: String, +base: U32, +id: Id) -> IO(Commit):
-  do IO<Commit>:
-    r : F.Outcome(Scan) <- scan_file(path, id)
-    verify_again(r, written, path, base, id)
-
-def append_opened(opened: F.Outcome(File), bytes: F.Bytes, path: String, +base: U32, +id: Id) -> IO(Commit):
+def write_frame_opened(opened: F.Outcome(File), frame: F.Bytes, path: String, base: U32, id: SC.Id) -> IO(Commit):
   match opened:
     case Fail{err}: IO.pure(Commit, Unwritten{err})
     case Done{f}:
       do IO<Commit>:
-        written : F.Outcome(Unit) <- F.write_opened(Done{f}, record(base, id, bytes))
-        verify_path(written, path, base, id)
+        written : F.Outcome(Unit) <- PS.write_and_fsync(f, frame)
+        after_write(written, path, base, id)
 
-def append_prepared(encoded: F.Outcome(F.Bytes), nonce: F.Outcome(Id), +path: String, base: U32) -> IO(Commit):
-  match encoded nonce:
-    case Fail{err} _: IO.pure(Commit, Unwritten{err})
-    case _ Fail{err}: IO.pure(Commit, Unwritten{err})
-    case Done{bytes} Done{id}:
+def append_checked(match_rev: Bool, +path: String, base: U32, id: SC.Id, frame: F.Bytes) -> IO(Commit):
+  match match_rev:
+    case False{}: IO.pure(Commit, Conflict{})
+    case True{}:
       do IO<Commit>:
         opened : F.Outcome(File) <- File.open(path, "a")
-        append_opened(opened, bytes, path, base, id)
+        write_frame_opened(opened, frame, path, base, id)
 
-def random_id(a: F.Outcome(U32), b: F.Outcome(U32)) -> F.Outcome(Id):
-  do Result<&1, &1, U32 & String, Id>:
-    x : U32 <- a
-    y : U32 <- b
-    return Id{x, y}
+def commit_after_scan(scanned: F.Outcome(SC.Scan), is_resume: Bool, path: String, +base: U32, +id: SC.Id, frame: F.Bytes) -> IO(Commit):
+  match scanned:
+    case Fail{(_, msg)}:
+      match is_resume:
+        case True{}: IO.pure(Commit, Uncertain{id, msg})
+        case False{}: IO.pure(Commit, Unwritten{(T.err_io(), msg)})
+    case Done{SC.Scan{_, _, _, True{}, _}}: IO.pure(Commit, Saved{})
+    case Done{SC.Scan{rev, _, _, False{}, _}}:
+      append_checked(U32.is_eq(rev, base), path, base, id, frame)
+
+def locked_append(+path: String, base: U32, +id: SC.Id, frame: F.Bytes, is_resume: Bool) -> IO(Commit):
+  do IO<Commit>:
+    scanned : F.Outcome(SC.Scan) <- scan_file_unlocked(path, id)
+    commit_after_scan(scanned, is_resume, path, base, id, frame)
+
+# Verify target path is writable (creating empty file if absent) before taking
+# <path>.lock so read-only files fail cleanly with EACCES without side effects.
+def precheck_writable(opened: F.Outcome(File), +path: String, base: U32, id: SC.Id, frame: F.Bytes, is_resume: Bool) -> IO(Commit):
+  match opened:
+    case Fail{err}: IO.pure(Commit, Unwritten{err})
+    case Done{f}:
+      do IO<Commit>:
+        File.close(f)
+        with_write_lock(Commit, path, _ => locked_append(path, base, id, frame, is_resume), err => Unwritten{err})
+
+def append_frame(frame_res: F.Outcome(F.Bytes), nonce: F.Outcome(SC.Id), +path: String, base: U32, is_resume: Bool) -> IO(Commit):
+  match frame_res nonce:
+    case Fail{err} _: IO.pure(Commit, Unwritten{err})
+    case _ Fail{err}: IO.pure(Commit, Unwritten{err})
+    case Done{frame} Done{id}:
+      do IO<Commit>:
+        opened : F.Outcome(File) <- File.open(path, "a")
+        precheck_writable(opened, path, base, id, frame, is_resume)
+
+def prepare_delta_frame(encoded: F.Outcome(F.Bytes), base: U32, id: SC.Id) -> F.Outcome(F.Bytes):
+  match encoded:
+    case Fail{err}: Fail{err}
+    case Done{payload}: Done{SC.delta_frame(base, id, payload)}
+
+def prepare_ipc_frame(encoded: F.Outcome(F.Bytes), base: U32, id: SC.Id) -> F.Outcome(F.Bytes):
+  match encoded:
+    case Fail{err}: Fail{err}
+    case Done{payload}: Done{SC.record(base, id, payload)}
+
+def append_prepared(encoded: F.Outcome(F.Bytes), nonce: F.Outcome(SC.Id), +path: String, +base: U32) -> IO(Commit):
+  match nonce:
+    case Fail{err}: IO.pure(Commit, Unwritten{err})
+    case Done{+id}: append_frame(prepare_ipc_frame(encoded, base, id), Done{id}, path, base, False{})
+
+def commit_deltas_with_nonce(encoded: F.Outcome(F.Bytes), nonce: F.Outcome(SC.Id), +path: String, +base: U32, is_resume: Bool) -> IO(Commit):
+  match nonce:
+    case Fail{err}: IO.pure(Commit, Unwritten{err})
+    case Done{+id}: append_frame(prepare_delta_frame(encoded, base, id), Done{id}, path, base, is_resume)
+
+def commit_deltas(path: String, base: U32, deltas: CM.Deltas) -> IO(Commit):
+  do IO<Commit>:
+    a : F.Outcome(U32) <- IO.random_u32()
+    b : F.Outcome(U32) <- IO.random_u32()
+    commit_deltas_with_nonce(SC.encode_deltas(deltas), random_id(a, b), path, base, False{})
+
+def resume_deltas(+id: SC.Id, +path: String, +base: U32, deltas: CM.Deltas) -> IO(Commit):
+  commit_deltas_with_nonce(SC.encode_deltas(deltas), Done{id}, path, base, True{})
 
 def commit(path: String, base: U32, entries: Entries) -> IO(Commit):
   do IO<Commit>:
     a : F.Outcome(U32) <- IO.random_u32()
     b : F.Outcome(U32) <- IO.random_u32()
-    append_prepared(serialize(entries), random_id(a, b), path, base)
+    append_prepared(SC.serialize(entries), random_id(a, b), path, base)
 
-def resume_retry(retry: Bool, id: Id, path: String, base: U32, entries: Entries) -> IO(Commit):
-  match retry:
-    case True{}: append_prepared(serialize(entries), Done{id}, path, base)
-    case False{}: IO.pure(Commit, Conflict{})
+def resume(+id: SC.Id, +path: String, +base: U32, entries: Entries) -> IO(Commit):
+  append_frame(prepare_ipc_frame(SC.serialize(entries), base, id), Done{id}, path, base, True{})
 
-def resume_after(r: F.Outcome(Scan), id: Id, path: String, +base: U32, entries: Entries) -> IO(Commit):
-  match r:
-    case Fail{(_, message)}: IO.pure(Commit, Uncertain{id, message})
-    case Done{Scan{_, _, True{}, _}}: IO.pure(Commit, Saved{})
-    case Done{Scan{rev, _, False{}, _}}:
-      resume_retry(U32.is_eq(rev, base), id, path, base, entries)
-
-def resume(+id: Id, +path: String, +base: U32, entries: Entries) -> IO(Commit):
-  do IO<Commit>:
-    r : F.Outcome(Scan) <- scan_file(path, id)
-    resume_after(r, id, path, base, entries)
-
-# Bend 2.0.40 Base.File exposes open/read/write/size/close without File.rename,
-# File.remove, or File.sync. Compaction writes a single BDB3 checkpoint frame to
-# an exclusively created sibling temp file, closes it, and atomically replaces
-# the target via same-directory mv -f -- (rename(2)), cleaning up via rm -f --
-# on error. Durability across sudden power loss depends on OS writeback.
-def remove_temp(tmp: String) -> IO(Unit):
-  do IO<Unit>:
-    _ : Result<&1, &1, U32 & String, U32 & (String & String)> <- Process.run("rm", ["-f", "--", tmp], "", 4096, 10000)
-    return Unit{}
+# --- Crash-Safe Atomic Compaction (VACUUM) via fsync + rename + fsync_dir ---
 
 def cleanup_fail(-A: Type, tmp: String, err: U32 & String) -> IO(F.Outcome(A)):
   do IO<F.Outcome(A)>:
-    remove_temp(tmp)
+    PS.unlink_quiet(tmp)
     return Fail{err}
 
-def rename_status(r: Result<&1, &1, U32 & String, U32 & (String & String)>, tmp: String, next_rev: U32) -> IO(F.Outcome(U32)):
-  match r:
-    case Done{Tuple{0, _}}: IO.pure(F.Outcome(U32), Done{next_rev})
-    case Done{Tuple{_, Tuple{_, stderr}}}:
-      cleanup_fail(U32, tmp, (T.err_io(), "failed to replace database file during compaction: " ++ stderr))
-    case Fail{err}: cleanup_fail(U32, tmp, err)
+def after_dir_compact(res: F.Outcome(Unit), out: SC.Loaded) -> F.Outcome(SC.Loaded):
+  match res:
+    case Fail{err}: Fail{err}
+    case Done{_}: Done{out}
 
-def replace_file(+tmp: String, path: String, next_rev: U32) -> IO(F.Outcome(U32)):
-  do IO<F.Outcome(U32)>:
-    r : Result<&1, &1, U32 & String, U32 & (String & String)> <- Process.run("mv", ["-f", "--", tmp, path], "", 4096, 30000)
-    rename_status(r, tmp, next_rev)
+def after_rename(renamed: F.Outcome(Unit), tmp: String, path: String, out: SC.Loaded) -> IO(F.Outcome(SC.Loaded)):
+  match renamed:
+    case Fail{err}: cleanup_fail(SC.Loaded, tmp, err)
+    case Done{_}:
+      do IO<F.Outcome(SC.Loaded)>:
+        ds : F.Outcome(Unit) <- PS.sync_parent(path)
+        return after_dir_compact(ds, out)
 
-def compact_after_write(written: F.Outcome(Unit), tmp: String, path: String, next_rev: U32) -> IO(F.Outcome(U32)):
+def after_compact_write(written: F.Outcome(Unit), +tmp: String, +path: String, out: SC.Loaded) -> IO(F.Outcome(SC.Loaded)):
   match written:
-    case Fail{err}: cleanup_fail(U32, tmp, err)
-    case Done{_}: replace_file(tmp, path, next_rev)
+    case Fail{err}: cleanup_fail(SC.Loaded, tmp, err)
+    case Done{_}:
+      do IO<F.Outcome(SC.Loaded)>:
+        renamed : F.Outcome(Unit) <- PS.rename(tmp, path)
+        after_rename(renamed, tmp, path, out)
 
-def compact_write_opened(opened: F.Outcome(File), frame: F.Bytes, +tmp: String, path: String, next_rev: U32) -> IO(F.Outcome(U32)):
+def write_compact_temp(opened: F.Outcome(File), frame: F.Bytes, tmp: String, path: String, out: SC.Loaded) -> IO(F.Outcome(SC.Loaded)):
   match opened:
-    case Fail{err}: IO.pure(F.Outcome(U32), Fail{err})
+    case Fail{err}: IO.pure(F.Outcome(SC.Loaded), Fail{err})
     case Done{f}:
-      do IO<F.Outcome(U32)>:
-        written : F.Outcome(Unit) <- F.write_opened(Done{f}, frame)
-        compact_after_write(written, tmp, path, next_rev)
+      do IO<F.Outcome(SC.Loaded)>:
+        written : F.Outcome(Unit) <- PS.write_and_fsync(f, frame)
+        after_compact_write(written, tmp, path, out)
 
-def compact_prepared(encoded: F.Outcome(F.Bytes), nonce: F.Outcome(Id), +path: String, +next_rev: U32) -> IO(F.Outcome(U32)):
+def compact_write_prepared(encoded: F.Outcome(F.Bytes), nonce: F.Outcome(SC.Id), +path: String, +next_rev: U32, state: SC.CatalogState) -> IO(F.Outcome(SC.Loaded)):
   match encoded nonce:
-    case Fail{err} _: IO.pure(F.Outcome(U32), Fail{err})
-    case _ Fail{err}: IO.pure(F.Outcome(U32), Fail{err})
-    case Done{bytes} Done{Id{+hi, +lo}}:
+    case Fail{err} _: IO.pure(F.Outcome(SC.Loaded), Fail{err})
+    case _ Fail{err}: IO.pure(F.Outcome(SC.Loaded), Fail{err})
+    case Done{bytes} Done{SC.Id{+hi, +lo}}:
       +tmp = path ++ ".compact." ++ U32.hex(hi) ++ U32.hex(lo)
-      frame = checkpoint(next_rev, Id{hi, lo}, bytes)
-      do IO<F.Outcome(U32)>:
+      frame = SC.compact_checkpoint(next_rev, SC.Id{hi, lo}, bytes)
+      do IO<F.Outcome(SC.Loaded)>:
         opened : F.Outcome(File) <- File.open(tmp, "x")
-        compact_write_opened(opened, frame, tmp, path, next_rev)
+        write_compact_temp(opened, frame, tmp, path, SC.Loaded{next_rev, state})
 
-def compact_writable(opened: F.Outcome(File), path: String, next_rev: U32, entries: Entries) -> IO(F.Outcome(U32)):
-  match opened:
-    case Fail{err}: IO.pure(F.Outcome(U32), Fail{err})
-    case Done{f}:
-      do IO<F.Outcome(U32)>:
-        File.close(f)
+def compact_checked(overflow: Bool, path: String, revision: U32, +state: SC.CatalogState) -> IO(F.Outcome(SC.Loaded)):
+  match overflow:
+    case True{}: IO.pure(F.Outcome(SC.Loaded), Fail{(T.err_overflow(), "database revision limit exceeded")})
+    case False{}:
+      SC.CatalogState{entries, metas} = state
+      do IO<F.Outcome(SC.Loaded)>:
         a : F.Outcome(U32) <- IO.random_u32()
         b : F.Outcome(U32) <- IO.random_u32()
-        compact_prepared(serialize(entries), random_id(a, b), path, next_rev)
+        compact_write_prepared(SC.encode_catalog_compact(entries, metas), random_id(a, b), path, U32.inc(revision), state)
 
-def compact_checked(overflow: Bool, +path: String, revision: U32, entries: Entries) -> IO(F.Outcome(U32)):
-  match overflow:
-    case True{}: IO.pure(F.Outcome(U32), Fail{(T.err_overflow(), "database revision limit exceeded")})
-    case False{}:
-      do IO<F.Outcome(U32)>:
-        opened : F.Outcome(File) <- File.open(path, "r+")
-        compact_writable(opened, path, U32.inc(revision), entries)
+def compact_scanned_latest(loaded: F.Outcome(SC.Loaded), path: String) -> IO(F.Outcome(SC.Loaded)):
+  match loaded:
+    case Fail{err}: IO.pure(F.Outcome(SC.Loaded), Fail{err})
+    case Done{SC.Loaded{+rev, state}}: compact_checked(U32.is_eq(rev, 4294967295), path, rev, state)
 
-def compact_at(+path: String, +revision: U32, entries: Entries) -> IO(F.Outcome(U32)):
-  compact_checked(U32.is_eq(revision, 4294967295), path, revision, entries)
+def compact_latest_locked(+path: String) -> IO(F.Outcome(SC.Loaded)):
+  do IO<F.Outcome(SC.Loaded)>:
+    r : F.Outcome(SC.Scan) <- scan_file_unlocked(path, SC.Id{0, 0})
+    compact_scanned_latest(materialize_result(r), path)
 
-def compact_done(r: F.Outcome(U32), entries: Entries) -> F.Outcome(Snapshot):
+def compact_latest_writable(opened: F.Outcome(File), +path: String) -> IO(F.Outcome(SC.Loaded)):
+  match opened:
+    case Fail{err}: IO.pure(F.Outcome(SC.Loaded), Fail{err})
+    case Done{f}:
+      do IO<F.Outcome(SC.Loaded)>:
+        File.close(f)
+        with_write_lock(F.Outcome(SC.Loaded), path, _ => compact_latest_locked(path), err => Fail{err})
+
+# Race-free VACUUM: verifies writability, acquires LOCK_EX, materializes the
+# latest committed state on disk, writes an fsync'd BDB5 checkpoint temp file,
+# atomically renames it into place, and fsyncs the parent directory.
+def compact_latest(+path: String) -> IO(F.Outcome(SC.Loaded)):
+  do IO<F.Outcome(SC.Loaded)>:
+    opened : F.Outcome(File) <- File.open(path, "r+")
+    compact_latest_writable(opened, path)
+
+def compact_loaded_explicit(scanned: F.Outcome(SC.Scan), path: String, entries: Entries, metas: CM.MetaList) -> IO(F.Outcome(SC.Loaded)):
+  match scanned:
+    case Fail{err}: IO.pure(F.Outcome(SC.Loaded), Fail{err})
+    case Done{SC.Scan{+rev, _, _, _, _}}:
+      compact_checked(U32.is_eq(rev, 4294967295), path, rev, SC.CatalogState{entries, metas})
+
+def compact_explicit_locked(+path: String, entries: Entries, metas: CM.MetaList) -> IO(F.Outcome(SC.Loaded)):
+  do IO<F.Outcome(SC.Loaded)>:
+    r : F.Outcome(SC.Scan) <- scan_file_unlocked(path, SC.Id{0, 0})
+    compact_loaded_explicit(r, path, entries, metas)
+
+def compact_explicit_writable(opened: F.Outcome(File), +path: String, entries: Entries, metas: CM.MetaList) -> IO(F.Outcome(SC.Loaded)):
+  match opened:
+    case Fail{err}: IO.pure(F.Outcome(SC.Loaded), Fail{err})
+    case Done{f}:
+      do IO<F.Outcome(SC.Loaded)>:
+        File.close(f)
+        with_write_lock(F.Outcome(SC.Loaded), path, _ => compact_explicit_locked(path, entries, metas), err => Fail{err})
+
+def loaded_to_snap(r: F.Outcome(SC.Loaded)) -> F.Outcome(SC.Snapshot):
   match r:
     case Fail{err}: Fail{err}
-    case Done{rev}: Done{Snapshot{rev, entries}}
+    case Done{SC.Loaded{rev, SC.CatalogState{entries, _}}}: Done{SC.Snapshot{rev, entries}}
 
-def compact_loaded(path: String, snap: F.Outcome(Snapshot), +entries: Entries) -> IO(F.Outcome(Snapshot)):
-  match snap:
-    case Fail{err}: IO.pure(F.Outcome(Snapshot), Fail{err})
-    case Done{Snapshot{rev, _}}:
-      do IO<F.Outcome(Snapshot)>:
-        r : F.Outcome(U32) <- compact_at(path, rev, entries)
-        return compact_done(r, entries)
-
-def compact(+path: String, entries: Entries) -> IO(F.Outcome(Snapshot)):
-  do IO<F.Outcome(Snapshot)>:
-    snap : F.Outcome(Snapshot) <- load(path)
-    compact_loaded(path, snap, entries)
+def compact(+path: String, entries: Entries) -> IO(F.Outcome(SC.Snapshot)):
+  do IO<F.Outcome(SC.Snapshot)>:
+    opened : F.Outcome(File) <- File.open(path, "r+")
+    r : F.Outcome(SC.Loaded) <- compact_explicit_writable(opened, path, entries, Nil{})
+    return loaded_to_snap(r)
