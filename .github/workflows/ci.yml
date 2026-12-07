@@ -55,6 +55,7 @@ jobs:
             echo "Found forbidden @unsafe annotation" >&2
             exit 1
           fi
+          scripts/check-effect-boundary.sh
           pure_count=0
           for f in src/*.bend tests/fuzz.bend; do
             case "$f" in
