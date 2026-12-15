@@ -1,6 +1,5 @@
 import Base
 import ./table.bend as T
-import ./arrow_layout.bend as A
 import ./parquet_wire.bend as W
 
 def bit_width(max_level: U32) -> U32:

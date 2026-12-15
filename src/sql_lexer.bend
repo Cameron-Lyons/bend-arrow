@@ -151,7 +151,7 @@ def block_star(code: U32, acc: Tokens) -> Checked(LexState):
     case 42: Done{BlockStar{acc}}
     case _: Done{BlockComment{acc}}
 
-def num_int_other(bad: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
+def num_other(bad: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match bad:
     case True{}: error(LexState, "invalid numeric literal")
     case False{}: bare(code, "", Number{String.reverse(buf)} <> acc)
@@ -159,7 +159,7 @@ def num_int_other(bad: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(Le
 def num_int_exp(is_exp: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match is_exp:
     case True{}: Done{NumExpSign{SCon{Chr{code}, buf}, acc}}
-    case False{}: num_int_other(is_ident_char(code), code, buf, acc)
+    case False{}: num_other(is_ident_char(code), code, buf, acc)
 
 def num_int_dot(is_dot: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match is_dot:
@@ -176,22 +176,17 @@ def num_dot_digit(is_digit: Bool, +code: U32, acc: Tokens) -> Checked(LexState):
     case True{}: Done{NumFrac{SCon{Chr{code}, SCon{Chr{46}, ""}}, acc}}
     case False{}: bare(code, "", Symbol{46} <> acc)
 
-def num_frac_other(bad: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
-  match bad:
-    case True{}: error(LexState, "invalid numeric literal")
-    case False{}: bare(code, "", Number{String.reverse(buf)} <> acc)
-
 def num_frac_exp(is_exp: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match is_exp:
     case True{}: Done{NumExpSign{SCon{Chr{code}, buf}, acc}}
-    case False{}: num_frac_other(U32.is_eq(code, 46) || is_ident_char(code), code, buf, acc)
+    case False{}: num_other(U32.is_eq(code, 46) || is_ident_char(code), code, buf, acc)
 
 def num_frac_digit(is_digit: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match is_digit:
     case True{}: Done{NumFrac{SCon{Chr{code}, buf}, acc}}
     case False{}: num_frac_exp(is_exp_char(code), code, buf, acc)
 
-def num_exp_sign_digit(is_digit: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
+def num_exp_digit(is_digit: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match is_digit:
     case True{}: Done{NumExp{SCon{Chr{code}, buf}, acc}}
     case False{}: error(LexState, "invalid numeric literal exponent")
@@ -200,22 +195,12 @@ def num_exp_sign(+code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match code:
     case 43: Done{NumExpDigit{SCon{Chr{43}, buf}, acc}}
     case 45: Done{NumExpDigit{SCon{Chr{45}, buf}, acc}}
-    case +c: num_exp_sign_digit(Char.is_digit(Chr{c}), c, buf, acc)
-
-def num_exp_digit(is_digit: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
-  match is_digit:
-    case True{}: Done{NumExp{SCon{Chr{code}, buf}, acc}}
-    case False{}: error(LexState, "invalid numeric literal exponent")
-
-def num_exp_other(bad: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
-  match bad:
-    case True{}: error(LexState, "invalid numeric literal")
-    case False{}: bare(code, "", Number{String.reverse(buf)} <> acc)
+    case +c: num_exp_digit(Char.is_digit(Chr{c}), c, buf, acc)
 
 def num_exp_step(is_digit: Bool, +code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match is_digit:
     case True{}: Done{NumExp{SCon{Chr{code}, buf}, acc}}
-    case False{}: num_exp_other(U32.is_eq(code, 46) || is_ident_char(code), code, buf, acc)
+    case False{}: num_other(U32.is_eq(code, 46) || is_ident_char(code), code, buf, acc)
 
 def quoted_step(closing: Bool, q: U32, code: U32, buf: String, acc: Tokens) -> Checked(LexState):
   match closing:

@@ -4,24 +4,6 @@ import ./sql_parse.bend as P
 import ./sql_eval.bend as E
 import ./table.bend as T
 
-def cmp_int(ah: U32, al: U32, bh: U32, bl: U32) -> Cmp:
-  E.cmp_int(ah, al, bh, bl)
-
-def unsigned_cmp(ah: U32, al: U32, bh: U32, bl: U32) -> Cmp:
-  E.unsigned_cmp(ah, al, bh, bl)
-
-def real_order(ah: U32, al: U32, bh: U32, bl: U32) -> Cmp:
-  E.real_order(ah, al, bh, bl)
-
-def float_order(a: F32, b: F32) -> Cmp:
-  E.float_order(a, b)
-
-def compare(a: T.Cell, b: T.Cell, op: P.Comparison) -> L.Checked(Bool):
-  E.compare(a, b, op)
-
-def Predicate() -> Data:
-  E.BPred
-
 def bind_where_pred(pred: P.Pred, scope: E.Scope, outer: Maybe<&2, E.Scope>) -> L.Checked(E.BPred):
   do L.Checked<E.BPred>:
     +bp : E.BoundPredOut <- E.bind_pred_scoped(pred, scope, outer, Nil{})
@@ -37,9 +19,6 @@ def parse(tokens: L.Tokens, cols: List<&2, T.Column>) -> L.Checked(E.BPred):
 
 def test(pred: E.BPred, row: List<&2, T.Cell>) -> L.Checked(Bool):
   E.eval_bpred(pred, row, Nil{}, Nil{})
-
-def test_scoped(pred: E.BPred, row: List<&2, T.Cell>, outer_row: List<&2, T.Cell>) -> L.Checked(Bool):
-  E.eval_bpred(pred, row, outer_row, Nil{})
 
 def keep_row(keep: Bool, row: List<&2, T.Cell>, acc: T.Rows) -> T.Rows:
   match keep:
@@ -65,10 +44,3 @@ def apply_pred(rows: T.Rows, pred: P.Pred, scope: E.Scope, outer: Maybe<&2, E.Sc
   do L.Checked<T.Rows>:
     bp : E.BPred <- bind_where_pred(pred, scope, outer)
     filter_bound(bp, rows, outer_row)
-
-def apply(table: T.Table, tokens: L.Tokens) -> L.Checked(T.Table):
-  T.Table{+cols, rows} = table
-  do L.Checked<T.Table>:
-    bp : E.BPred <- parse(tokens, cols)
-    valid : T.Rows <- filter_bound(bp, rows, Nil{})
-    return T.Table{cols, valid}

@@ -514,14 +514,6 @@ def val_nulls(v: Validity) -> U32:
   Validity{_, n, _} = v
   n
 
-def val_len(v: Validity) -> U32:
-  Validity{l, _, _} = v
-  l
-
-def val_bitmap(v: Validity) -> Bytes:
-  Validity{_, _, b} = v
-  b
-
 def wrap_list_batch(v: Validity, offs: Bytes, child: Batch, rest: Batch) -> Batch:
   Validity{len, nulls, bitmap} = v
   Batch{cns, cbs} = child

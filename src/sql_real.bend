@@ -325,9 +325,3 @@ def parse_sci_kind(is_double: Bool, is_float: Bool, whole: String, fraction: Str
 
 def parse_sci(whole: String, fraction: String, exp_neg: Bool, exp_digits: String, negative: Bool, +kind: String) -> L.Checked(T.Cell):
   parse_sci_kind(String.eq(kind, "DOUBLE"), String.eq(kind, "FLOAT"), whole, fraction, exp_neg, exp_digits, negative)
-
-def double(whole: String, fraction: String, negative: Bool) -> L.Checked(T.Cell):
-  parse_sci(whole, fraction, False{}, "0", negative, "DOUBLE")
-
-def parse(whole: String, fraction: String, negative: Bool, +kind: String) -> L.Checked(T.Cell):
-  parse_sci(whole, fraction, False{}, "0", negative, kind)

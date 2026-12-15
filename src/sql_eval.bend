@@ -1345,11 +1345,6 @@ def output_scope(outputs: List<&2, Output>) -> Scope:
     case Nil{}: Nil{}
     case Out{_, sc} <> rest: sc <> output_scope(rest)
 
-def output_columns(outputs: List<&2, Output>) -> List<&2, T.Column>:
-  match outputs:
-    case Nil{}: Nil{}
-    case Out{_, ScopeCol{_, c}} <> rest: c <> output_columns(rest)
-
 def valid_outputs_keys(outputs: List<&2, Output>, +allowed: List<&2, Nat>) -> Bool:
   match outputs:
     case Nil{}: True{}
@@ -1440,7 +1435,3 @@ def bind_item_scalar(it: P.Item, cols: List<&2, T.Column>) -> L.Checked(Output):
   do L.Checked<Output>:
     +pr : ProjResult <- bind_proj_item(it, scope_from_cols(cols, None{}), None{}, Nil{})
     P.expect(Output, Bool.not(has_agg_specs(pr_specs(pr))), pr_out(pr), "SET requires a scalar value")
-
-def eval_scalar_out(out: Output, row: List<&2, T.Cell>) -> L.Checked(T.Cell):
-  Out{be, _} = out
-  eval_bexpr(be, row, Nil{}, Nil{})

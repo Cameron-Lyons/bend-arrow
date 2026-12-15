@@ -381,21 +381,6 @@ def cast_type_name(rest: L.Tokens) -> L.Checked(String):
     case Con{L.Symbol{58}, Con{L.Name{name}, Nil{}}}: Done{canonical_type(String.to_upper(name))}
     case _: L.error(String, "expected ::TYPE")
 
-def cast_tail(rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
-  do L.Checked<Maybe<&2, String>>:
-    name : String <- cast_type_name(rest)
-    return Some{name}
-
-def cast_none(rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
-  match rest:
-    case Nil{}: Done{None{}}
-    case _: L.error(Maybe<&2, String>, "expected ::TYPE")
-
-def cast(found: Bool, rest: L.Tokens) -> L.Checked(Maybe<&2, String>):
-  match found:
-    case True{}: cast_tail(rest)
-    case False{}: cast_none(rest)
-
 def literal_from_expr(e: Expr) -> L.Checked(Literal):
   match e:
     case Constant{lit}: Done{lit}
@@ -1015,10 +1000,6 @@ def parse_pred_full(+tokens: L.Tokens) -> L.Checked(Pred):
     v : ParseVal <- parse_node(fuel, PMOr{}, tokens, dummy_expr(), Always{True{}}, Nil{}, Nil{}, False{}, False{})
     pv_expect_pred_eof(v)
 
-def parse_pred_prefix(+tokens: L.Tokens) -> L.Checked(ParseVal):
-  +fuel : Nat = Nat.add(64n, List.length(&2, L.Token, tokens))
-  parse_node(fuel, PMOr{}, tokens, dummy_expr(), Always{True{}}, Nil{}, Nil{}, False{}, False{})
-
 def expression(tokens: L.Tokens) -> L.Checked(Expr):
   parse_expr_full(tokens)
 
@@ -1104,15 +1085,6 @@ def segments_go(tokens: L.Tokens, +current: L.Tokens, +acc: List<&2, L.Tokens>, 
 
 def segments(tokens: L.Tokens, current: L.Tokens, acc: List<&2, L.Tokens>) -> List<&2, L.Tokens>:
   segments_go(tokens, current, acc, 0, 0)
-
-def items(parts: List<&2, L.Tokens>) -> L.Checked(List<&2, Item>):
-  match parts:
-    case Nil{}: Done{Nil{}}
-    case h <> t:
-      do L.Checked<List<&2, Item>>:
-        first : Item <- item(h)
-        rest : List<&2, Item> <- items(t)
-        return first <> rest
 
 def select_items(parts: List<&2, L.Tokens>) -> L.Checked(List<&2, SelectItem>):
   match parts:

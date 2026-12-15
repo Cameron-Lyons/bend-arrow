@@ -4,7 +4,6 @@ import ./arrow.bend as Arrow
 import ./arrow_layout.bend as L
 import ./table.bend as T
 import ./file_bytes.bend as F
-import ./parquet_wire.bend as W
 import ./parquet_dremel.bend as D
 import ./parquet_write.bend as Writer
 import ./parquet_read.bend as Reader
@@ -110,13 +109,6 @@ def open_writer_compiled(res: F.Outcome(Writer.CompiledSchema), path: String, co
 def open_writer(schema: List<&2, T.Column>, path: String, codec: Codec) -> IO(F.Outcome(FileWriter)):
   open_writer_compiled(Writer.compile_schema(schema), path, to_writer_codec(codec))
 
-def cols_match(a: List<&2, T.Column>, b: List<&2, T.Column>) -> Bool:
-  match a b:
-    case Nil{} Nil{}: True{}
-    case T.Column{n1, t1} <> r1 T.Column{n2, t2} <> r2:
-      String.eq(n1, n2) && String.eq(t1, t2) && cols_match(r1, r2)
-    case _ _: False{}
-
 def schema_cols(cs: Writer.CompiledSchema) -> List<&2, T.Column>:
   Writer.CompiledSchema{cols, _, _, _, _} = cs
   cols
@@ -168,22 +160,11 @@ def write_rg_checked(same: Bool, file: File, schema: Writer.CompiledSchema, code
 def write_row_group(writer: FileWriter, batch: T.Table) -> IO(F.Outcome(FileWriter)):
   FileWriter{file, +schema, codec, offset, total_rows, groups_rev} = writer
   T.Table{bcols, rows} = batch
-  write_rg_checked(cols_match(schema_cols(schema), bcols), file, schema, codec, offset, total_rows, groups_rev, rows)
-
-def finish_writer_tail(file: File, tail: F.Outcome(F.Bytes)) -> IO(F.Outcome(Unit)):
-  match tail:
-    case Fail{err}:
-      do IO<F.Outcome(Unit)>:
-        File.close(file)
-        return Fail{err}
-    case Done{bytes}:
-      do IO<F.Outcome(Unit)>:
-        pair : File & F.Outcome(Unit) <- File.write_bytes(file, bytes)
-        F.closed(Unit, pair)
+  write_rg_checked(L.cols_match(schema_cols(schema), bcols), file, schema, codec, offset, total_rows, groups_rev, rows)
 
 def finish_writer(writer: FileWriter) -> IO(F.Outcome(Unit)):
   FileWriter{file, schema, _, offset, total_rows, groups_rev} = writer
-  finish_writer_tail(file, Writer.encode_footer_bytes(schema, total_rows, List.reverse(&2, F.Bytes, groups_rev), offset))
+  F.finish_writer_tail(file, Writer.encode_footer_bytes(schema, total_rows, List.reverse(&2, F.Bytes, groups_rev), offset))
 
 type FileReader is Type:
   FileReader{file: File, body_size: U32, meta: Reader.FileMetadata}

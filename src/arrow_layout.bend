@@ -32,33 +32,12 @@ def kind(name: String) -> Maybe<&2, Physical>:
     case "BOOLEAN": Some{Bit{}}
     case _: None{}
 
-def signed_name(width: U32) -> String:
-  match width:
-    case 8: "TINYINT"
-    case 16: "SMALLINT"
-    case 32: "INTEGER"
-    case _: "BIGINT"
-
-def unsigned_name(width: U32) -> String:
-  match width:
-    case 8: "UTINYINT"
-    case 16: "USMALLINT"
-    case 32: "UINTEGER"
-    case _: "UBIGINT"
-
-def integer_name(width: U32, signed: Bool) -> String:
-  match signed:
-    case True{}: signed_name(width)
-    case False{}: unsigned_name(width)
-
-def sql_type(kind: Physical) -> String:
-  match kind:
-    case Integer{w, s}: integer_name(w, s)
-    case Real{32}: "FLOAT"
-    case Real{_}: "DOUBLE"
-    case Utf8Type{}: "VARCHAR"
-    case Binary{}: "BLOB"
-    case Bit{}: "BOOLEAN"
+def cols_match(a: List<&2, T.Column>, b: List<&2, T.Column>) -> Bool:
+  match a b:
+    case Nil{} Nil{}: True{}
+    case T.Column{n1, t1} <> r1 T.Column{n2, t2} <> r2:
+      String.eq(n1, n2) && String.eq(t1, t2) && cols_match(r1, r2)
+    case _ _: False{}
 
 def length_go(-A: Data, xs: List<&2, A>, acc: U32) -> U32:
   match xs:
@@ -92,9 +71,6 @@ def pad_size(+n: U32, +alignment: U32) -> U32:
 def padded(+xs: Bytes, alignment: U32) -> Bytes:
   join(xs, zeros(pad_size(length(U32, xs), alignment)))
 
-def u16(+n: U32) -> Bytes:
-  [(n .&. 255 : U32), ((n >> 8n : U32) .&. 255 : U32)]
-
 def u32(+n: U32) -> Bytes:
   [(n .&. 255 : U32), ((n >> 8n : U32) .&. 255 : U32), ((n >> 16n : U32) .&. 255 : U32), (n >> 24n : U32)]
 
@@ -126,17 +102,6 @@ def push_if(full: Bool, word: U32, acc: Bytes) -> Bytes:
   match full:
     case True{}: word <> acc
     case False{}: acc
-
-def bits_go(xs: List<&2, Bool>, +mask: U32, word: U32, acc: Bytes) -> Bytes:
-  match xs:
-    case Nil{}: bits_done(U32.is_eq(mask, 1), word, acc)
-    case h <> t:
-      +full = U32.is_eq(mask, 128)
-      +next_word = bit_or(h, word, mask)
-      bits_go(t, Bool.pick(U32, full, 1, (mask << 1n : U32)), Bool.pick(U32, full, 0, next_word), push_if(full, next_word, acc))
-
-def bits(xs: List<&2, Bool>, shift: U32, acc: U32) -> Bytes:
-  bits_go(xs, (1 << U32.to_nat(shift) : U32), acc, Nil{})
 
 type Split is Data:
   Parts{cells: List<&2, T.Cell>, rest: List<&2, List<&2, T.Cell>>}

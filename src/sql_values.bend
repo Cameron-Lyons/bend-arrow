@@ -84,28 +84,6 @@ def parse_raw_rows_go(tokens: L.Tokens, state: L.Checked(RawRowParse)) -> L.Chec
 def parse_raw_rows(tokens: L.Tokens) -> L.Checked(RawRows):
   parse_raw_rows_go(tokens, Done{RawNeedOpen{Nil{}}})
 
-def drop_close(reversed: L.Tokens) -> L.Checked(L.Tokens):
-  match reversed:
-    case L.Symbol{41} <> t: Done{List.reverse(&2, L.Token, t)}
-    case _: L.error(L.Tokens, "expected ')' in VALUES source")
-
-def names(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
-  match tokens:
-    case L.Name{name} <> Nil{}: Done{T.Column{name, "NULL"} <> Nil{}}
-    case L.Name{name} <> L.Symbol{44} <> t:
-      do L.Checked<List<&2, T.Column>>:
-        other : List<&2, T.Column> <- names(t)
-        return T.Column{name, "NULL"} <> other
-    case _: L.error(List<&2, T.Column>, "expected a VALUES column name")
-
-def columns(tokens: L.Tokens) -> L.Checked(List<&2, T.Column>):
-  match tokens:
-    case L.Name{_} <> L.Symbol{40} <> t:
-      do L.Checked<List<&2, T.Column>>:
-        ns : L.Tokens <- drop_close(List.reverse(&2, L.Token, t))
-        names(ns)
-    case _: L.error(List<&2, T.Column>, "VALUES source requires AS name(column, ...)")
-
 def integer_kind(+kind: String) -> Bool:
   String.eq(kind, "TINYINT") || String.eq(kind, "SMALLINT") || String.eq(kind, "INTEGER") || String.eq(kind, "INT") || String.eq(kind, "BIGINT")
 
@@ -168,15 +146,3 @@ def table_rows_go(rows: Rows, acc: List<&2, List<&2, T.Cell>>) -> List<&2, List<
 
 def table_rows(rows: Rows) -> List<&2, List<&2, T.Cell>>:
   table_rows_go(rows, Nil{})
-
-def from_split(s: P.Split) -> L.Checked(T.Table):
-  P.BeforeAfter{body, _, suffix} = s
-  do L.Checked<T.Table>:
-    cols : List<&2, T.Column> <- columns(suffix)
-    toks : L.Tokens <- drop_close(List.reverse(&2, L.Token, body))
-    +rows : Rows <- parse_rows(toks)
-    schema : List<&2, T.Column> <- infer(rows, cols)
-    return T.Table{schema, table_rows(rows)}
-
-def source(tokens: L.Tokens) -> L.Checked(T.Table):
-  from_split(P.split(tokens, L.Keyword{"AS"}))

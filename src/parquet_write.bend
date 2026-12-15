@@ -581,8 +581,5 @@ def encode_with(table: T.Table, codec: Codec) -> Result<&1, &1, (U32 & String), 
     schema : CompiledSchema <- compile_schema(cols)
     assemble_single_rg(schema, rows, codec)
 
-def write_bytes_with(table: T.Table, codec: Codec) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
-  encode_with(table, codec)
-
 def encode(table: T.Table) -> Result<&1, &1, (U32 & String), List<&2, U32>>:
   encode_with(table, Uncompressed{})

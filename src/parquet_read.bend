@@ -289,11 +289,6 @@ def sp_top(r: SchemaParseRes) -> W.R(List<&2, D.SchemaNode>):
     case SPTop{ns, _}: Done{ns}
     case _: W.fail(List<&2, D.SchemaNode>, "internal schema parse error")
 
-def is_plain_struct(gk: GroupKind) -> Bool:
-  match gk:
-    case GStruct{}: True{}
-    case _: False{}
-
 type SParseMode is Data:
   SMNode{allow_rep: Bool, path: List<&2, String>, cur_def: U32, cur_rep: U32}
   SMHdr{hdr: ElemHeader, allow_rep: Bool, path: List<&2, String>, cur_def: U32, cur_rep: U32}
@@ -704,11 +699,6 @@ def rep_zeros(n: Nat, acc: W.Bytes) -> W.Bytes:
   match n:
     case 0n: acc
     case 1n+k: rep_zeros(k, 0 <> acc)
-
-def def_consts(n: Nat, +v: U32, acc: W.Bytes) -> W.Bytes:
-  match n:
-    case 0n: acc
-    case 1n+k: def_consts(k, v, v <> acc)
 
 def decode_level_section(max_lvl: U32, +n: U32, size: U32, is_rep: Bool) -> W.P(W.Bytes):
   match max_lvl:

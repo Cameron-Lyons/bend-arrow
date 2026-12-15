@@ -29,12 +29,6 @@ def repeat_byte_rev(n: Nat, +b: U32, acc: W.Bytes) -> W.Bytes:
     case 0n: acc
     case 1n+p: repeat_byte_rev(p, b, b <> acc)
 
-def take_rev_go(bs: W.Bytes, n: U32, acc: W.Bytes) -> W.R(W.Bytes & W.Bytes):
-  match bs n:
-    case rest 0: Done{(rest, acc)}
-    case h <> t k: take_rev_go(t, (k - 1 : U32), h <> acc)
-    case Nil{} _: W.fail(W.Bytes & W.Bytes, "truncated ZSTD byte span")
-
 def take_len_go(bs: W.Bytes, n: U32, acc: W.Bytes, got: U32) -> (W.Bytes & (W.Bytes & U32)):
   match bs n:
     case rest 0: (rest, (List.reverse(&2, U32, acc), got))
@@ -959,7 +953,7 @@ def build_huff_table(+ws: List<&2, U32>) -> W.R(HuffTable):
   rc = Array.new(U32, 4n, 0)
   huff_build_after_sum(huff_sum_loop(ws, Done{HSum{0, 0, rc}}), ws)
 
-def huff_pair_res(r: W.R(HuffTable), rest: W.Bytes) -> W.R(W.Bytes & HuffTable):
+def pair_res(-A: Type, r: W.R(A), rest: W.Bytes) -> W.R(W.Bytes & A):
   match r:
     case Fail{e}: Fail{e}
     case Done{tbl}: Done{(rest, tbl)}
@@ -969,12 +963,12 @@ def huff_after_direct(r: W.R(W.Bytes & List<&2, U32>)) -> W.R(W.Bytes & HuffTabl
     case Fail{e}: Fail{e}
     case Done{pair}:
       (rest, ws) = pair
-      huff_pair_res(build_huff_table(ws), rest)
+      pair_res(HuffTable, build_huff_table(ws), rest)
 
 def huff_after_fse_ws(r: W.R(List<&2, U32>), rest: W.Bytes) -> W.R(W.Bytes & HuffTable):
   match r:
     case Fail{e}: Fail{e}
-    case Done{ws}: huff_pair_res(build_huff_table(ws), rest)
+    case Done{ws}: pair_res(HuffTable, build_huff_table(ws), rest)
 
 def huff_after_fse_take(r: W.R(W.Bytes & W.Bytes)) -> W.R(W.Bytes & HuffTable):
   match r:
@@ -1310,19 +1304,14 @@ def seq_table_rle_chk(ok: Bool, sym: U32, rest: W.Bytes) -> W.R(W.Bytes & FseTab
     case False{}: W.fail(W.Bytes & FseTable, "ZSTD RLE sequence symbol out of range")
     case True{}: Done{(rest, fse_rle_table(sym))}
 
-def seq_table_pair(r: W.R(FseTable), rest: W.Bytes) -> W.R(W.Bytes & FseTable):
-  match r:
-    case Fail{e}: Fail{e}
-    case Done{tbl}: Done{(rest, tbl)}
-
 def seq_table_after_hdr(r: W.R(FseHeader)) -> W.R(W.Bytes & FseTable):
   match r:
     case Fail{e}: Fail{e}
-    case Done{FseHeader{rest, al, probs}}: seq_table_pair(build_fse_table(al, probs), rest)
+    case Done{FseHeader{rest, al, probs}}: pair_res(FseTable, build_fse_table(al, probs), rest)
 
 def decode_seq_table(mode: U32, bs: W.Bytes, +max_sym: U32, max_al: U32, pre_al: U32, pre_probs: List<&2, U32>, prev: Maybe<&1, FseTable>) -> W.R(W.Bytes & FseTable):
   match mode bs prev:
-    case 0 rest _: seq_table_pair(build_fse_table(pre_al, pre_probs), rest)
+    case 0 rest _: pair_res(FseTable, build_fse_table(pre_al, pre_probs), rest)
     case 1 Nil{} _: W.fail(W.Bytes & FseTable, "truncated ZSTD RLE sequence symbol")
     case 1 +sym <> rest _: seq_table_rle_chk(U32.is_le(sym, max_sym), sym, rest)
     case 2 rest _: seq_table_after_hdr(read_fse_header(rest, max_sym, max_al))
