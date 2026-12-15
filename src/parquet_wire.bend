@@ -35,9 +35,6 @@ def advance(-A: Type, -B: Type, f: A -> P(B), pair: Bytes() & A) -> R(Bytes() & 
 def P.bind(-A: Type, -B: Type, v: P(A), f: A -> P(B)) -> P(B):
   bs => R.bind(Bytes() & A, Bytes() & B, v(bs), advance(A, B, f))
 
-def abort(-A: Type, reason: String) -> P(A):
-  bs => fail(Bytes() & A, reason)
-
 def lift(-A: Type, r: R(A)) -> P(A):
   match r:
     case Fail{err}: bs => Fail{err}
@@ -55,11 +52,6 @@ def count.go(-A: Data, xs: List<&2, A>, n: U32) -> U32:
 
 def count(-A: Data, xs: List<&2, A>) -> U32:
   count.go(A, xs, 0)
-
-def byte(bs: Bytes()) -> R(Bytes() & U32):
-  match bs:
-    case h <> t: Done{(t, h)}
-    case Nil{}: fail(Bytes() & U32, "unexpected end of input")
 
 def take_go(bs: Bytes(), n: U32, acc: Bytes()) -> R(Bytes() & Bytes()):
   match bs n:

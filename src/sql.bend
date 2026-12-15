@@ -1081,20 +1081,10 @@ def project_with_subs(grouped: Bool, group_ts: L.Tokens, +sitems: List<&2, P.Sel
     run_corr: List<&2, P.SelectItem> -> List<&2, SubTask> -> L.Checked(G.ScopedTable)) -> L.Checked(G.ScopedTable):
   project_tasks(collect_items_tasks(sitems), grouped, group_ts, sitems, having_opt, scope, outer, rows, outer_row, run_uncorr, run_corr)
 
-def check_non_empty_rows_corr(is_empty: Bool, run_empty: Unit -> L.Checked(T.Rows), run_loop: Unit -> L.Checked(T.Rows)) -> L.Checked(T.Rows):
+def check_non_empty_corr(-A: Data, is_empty: Bool, run_empty: Unit -> L.Checked(A), run_loop: Unit -> L.Checked(A)) -> L.Checked(A):
   match is_empty:
     case True{}: run_empty(Unit{})
     case False{}: run_loop(Unit{})
-
-def check_non_empty_sel_corr(is_empty: Bool, run_empty: Unit -> L.Checked(G.ScopedTable), run_loop: Unit -> L.Checked(G.ScopedTable)) -> L.Checked(G.ScopedTable):
-  match is_empty:
-    case True{}: run_empty(Unit{})
-    case False{}: run_loop(Unit{})
-
-def corr_where_keep(keep: Bool, row: Row, acc: T.Rows) -> T.Rows:
-  match keep:
-    case True{}: row <> acc
-    case False{}: acc
 
 def trim_end(reversed: L.Tokens) -> L.Tokens:
   match reversed:
@@ -1168,7 +1158,7 @@ def exec_sql(fuel: Nat, mode: ExecMode,
                     Nil{}, tables, outer, outer_row, Nil{}, G.ScopedTable{Nil{}, Nil{}}, Nil{},
                     P.Always{True{}}, Nil{}, Nil{}, Nil{}, Nil{}, None{})
                   out_vals(o),
-                +cp => +ct => check_non_empty_rows_corr(List.is_empty(&2, Row, frows),
+                +cp => +ct => check_non_empty_corr(T.Rows, List.is_empty(&2, Row, frows),
                   _ => do L.Checked<T.Rows>:
                     nr : Row = make_null_row(List.length(&2, E.ScopeCol, fscope))
                     o : ExecOut <- exec_sql(f, MTasks{}, Nil{}, Nil{}, ct, Nil{},
@@ -1196,7 +1186,7 @@ def exec_sql(fuel: Nat, mode: ExecMode,
                     Nil{}, tables, outer, outer_row, Nil{}, G.ScopedTable{Nil{}, Nil{}}, Nil{},
                     P.Always{True{}}, Nil{}, Nil{}, Nil{}, Nil{}, None{})
                   out_vals(o),
-                +si => +ct => check_non_empty_sel_corr(List.is_empty(&2, Row, wrows),
+                +si => +ct => check_non_empty_corr(G.ScopedTable, List.is_empty(&2, Row, wrows),
                   _ => do L.Checked<G.ScopedTable>:
                     nr : Row = make_null_row(List.length(&2, E.ScopeCol, fscope))
                     o : ExecOut <- exec_sql(f, MTasks{}, Nil{}, Nil{}, ct, Nil{},
@@ -1282,7 +1272,7 @@ def exec_sql(fuel: Nat, mode: ExecMode,
                 keep : Bool <- E.eval_bpred(bp, row, outer_row, Nil{})
                 exec_sql(Succ{f}, MCorrWhere{}, ctes, joins, tasks, rest_rows,
                   Nil{}, tables, outer, outer_row, Nil{}, G.ScopedTable{Nil{}, Nil{}}, Nil{},
-                  corr_pred, Nil{}, corr_tasks, corr_scope, corr_where_keep(keep, row, rows_rev), None{})
+                  corr_pred, Nil{}, corr_tasks, corr_scope, W.keep_row(keep, row, rows_rev), None{})
         case MCorrSelect{}:
           match rows:
             case Nil{}: Done{OutScoped{G.ScopedTable{unwrap_out_scope(sel_scope), List.reverse(&2, Row, rows_rev)}}}

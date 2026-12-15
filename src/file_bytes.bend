@@ -62,3 +62,14 @@ def create(path: String, encoded: Outcome(Bytes)) -> IO(Outcome(Unit)):
       do IO<Outcome(Unit)>:
         file : Outcome(File) <- File.open(path, "x")
         write_opened(file, bytes)
+
+def finish_writer_tail(file: File, tail: Outcome(Bytes)) -> IO(Outcome(Unit)):
+  match tail:
+    case Fail{err}:
+      do IO<Outcome(Unit)>:
+        File.close(file)
+        return Fail{err}
+    case Done{bytes}:
+      do IO<Outcome(Unit)>:
+        pair : File & Outcome(Unit) <- File.write_bytes(file, bytes)
+        closed(Unit, pair)

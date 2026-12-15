@@ -147,13 +147,6 @@ def open_writer(cols: List<&2, T.Column>, path: String) -> IO(F.Outcome(FileWrit
 def open_file_writer(cols: List<&2, T.Column>, path: String) -> IO(F.Outcome(FileWriter)):
   open_writer_with(cols, path, FileFormat{})
 
-def cols_match(a: List<&2, T.Column>, b: List<&2, T.Column>) -> Bool:
-  match a b:
-    case Nil{} Nil{}: True{}
-    case T.Column{n1, t1} <> r1 T.Column{n2, t2} <> r2:
-      String.eq(n1, n2) && String.eq(t1, t2) && cols_match(r1, r2)
-    case _ _: False{}
-
 def push_block(fmt: Format, blk: Writer.Block, blocks_rev: List<&2, Writer.Block>) -> List<&2, Writer.Block>:
   match fmt:
     case StreamFormat{}: blocks_rev
@@ -201,18 +194,7 @@ def write_batch_checked(same: Bool, file: File, +cols: List<&2, T.Column>, fmt: 
 def write_batch(writer: FileWriter, batch: T.Table) -> IO(F.Outcome(FileWriter)):
   FileWriter{file, +cols, fmt, off, blocks_rev} = writer
   T.Table{bcols, rows} = batch
-  write_batch_checked(cols_match(cols, bcols), file, cols, fmt, off, blocks_rev, rows)
-
-def finish_writer_tail(file: File, tail: F.Outcome(F.Bytes)) -> IO(F.Outcome(Unit)):
-  match tail:
-    case Fail{err}:
-      do IO<F.Outcome(Unit)>:
-        File.close(file)
-        return Fail{err}
-    case Done{bytes}:
-      do IO<F.Outcome(Unit)>:
-        pair : File & F.Outcome(Unit) <- File.write_bytes(file, bytes)
-        F.closed(Unit, pair)
+  write_batch_checked(L.cols_match(cols, bcols), file, cols, fmt, off, blocks_rev, rows)
 
 def finish_file_tail(cols: List<&2, T.Column>, blocks_rev: List<&2, Writer.Block>, +off: U32) -> F.Outcome(F.Bytes):
   do Result<&1, &1, U32 & String, F.Bytes>:
@@ -224,8 +206,8 @@ def finish_file_tail(cols: List<&2, T.Column>, blocks_rev: List<&2, Writer.Block
 def finish_writer(writer: FileWriter) -> IO(F.Outcome(Unit)):
   FileWriter{file, cols, fmt, off, blocks_rev} = writer
   match fmt:
-    case StreamFormat{}: finish_writer_tail(file, Done{Writer.eos_marker()})
-    case FileFormat{}: finish_writer_tail(file, finish_file_tail(cols, blocks_rev, off))
+    case StreamFormat{}: F.finish_writer_tail(file, Done{Writer.eos_marker()})
+    case FileFormat{}: F.finish_writer_tail(file, finish_file_tail(cols, blocks_rev, off))
 
 type ReadCursor is Data:
   StreamCursor{pos: U32, size: U32}

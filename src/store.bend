@@ -4,7 +4,6 @@ import ./posix_store.bend as PS
 import ./store_codec.bend as SC
 import ./catalog_meta.bend as CM
 import ./table.bend as T
-import ./sql.bend as SQL
 
 def Entries() -> Data:
   SC.Entries

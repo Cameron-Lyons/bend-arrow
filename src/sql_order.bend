@@ -3,7 +3,6 @@ import ./sql_lexer.bend as L
 import ./sql_parse.bend as P
 import ./arrow_layout.bend as A
 import ./sql_eval.bend as E
-import ./sql_where.bend as W
 import ./table.bend as T
 
 type SortKey is Data:
@@ -30,22 +29,22 @@ def byte_order(xs: List<&2, U32>, ys: List<&2, U32>) -> Cmp:
       then_order(U32.cmp(x, y), _ => byte_order(xt, yt))
 
 def wide_order(a: U32, b: U32, c: U32, d: U32, w: U32, x: U32, y: U32, z: U32) -> Cmp:
-  then_order(W.unsigned_cmp(a, b, w, x), _ => W.unsigned_cmp(c, d, y, z))
+  then_order(E.unsigned_cmp(a, b, w, x), _ => E.unsigned_cmp(c, d, y, z))
 
 def scalar_order(x: T.Cell, y: T.Cell) -> Cmp:
   match x y:
-    case T.Signed{ah, al} T.Signed{bh, bl}: W.cmp_int(ah, al, bh, bl)
-    case T.Unsigned{ah, al} T.Unsigned{bh, bl}: W.unsigned_cmp(ah, al, bh, bl)
+    case T.Signed{ah, al} T.Signed{bh, bl}: E.cmp_int(ah, al, bh, bl)
+    case T.Unsigned{ah, al} T.Unsigned{bh, bl}: E.unsigned_cmp(ah, al, bh, bl)
     case T.WideSigned{a, b, c, d} T.WideSigned{w, x, y, z}:
       wide_order(U32.xor(a, 2147483648), b, c, d, U32.xor(w, 2147483648), x, y, z)
     case T.WideUnsigned{a, b, c, d} T.WideUnsigned{w, x, y, z}: wide_order(a, b, c, d, w, x, y, z)
-    case T.Float{a} T.Float{b}: W.float_order(a, b)
-    case T.Double{ah, al} T.Double{bh, bl}: W.real_order(ah, al, bh, bl)
+    case T.Float{a} T.Float{b}: E.float_order(a, b)
+    case T.Double{ah, al} T.Double{bh, bl}: E.real_order(ah, al, bh, bl)
     case T.Boolean{a} T.Boolean{b}: Bool.cmp(a, b)
     case T.Utf8{a} T.Utf8{b}: String.order(a, b)
     case T.Bytes{a} T.Bytes{b}: byte_order(a, b)
     case T.Date32{a} T.Date32{b}: U32.cmp(U32.xor(a, 2147483648), U32.xor(b, 2147483648))
-    case T.Timestamp{ah, al} T.Timestamp{bh, bl}: W.cmp_int(ah, al, bh, bl)
+    case T.Timestamp{ah, al} T.Timestamp{bh, bl}: E.cmp_int(ah, al, bh, bl)
     case T.Decimal128{a, b, c, d} T.Decimal128{w, x, y, z}:
       wide_order(U32.xor(a, 2147483648), b, c, d, U32.xor(w, 2147483648), x, y, z)
     case _ _: EQ{}
@@ -193,15 +192,8 @@ def keys_scoped(tokens: L.Tokens, scope: E.Scope, grouping: Bool) -> L.Checked(L
     case L.Keyword{kw} <> rest: check_by(String.eq(kw, "BY"), rest, scope, grouping)
     case _: L.error(List<&2, SortKey>, "expected BY and column names")
 
-def keys(tokens: L.Tokens, cols: List<&2, T.Column>, grouping: Bool) -> L.Checked(List<&2, SortKey>):
-  keys_scoped(tokens, E.scope_from_cols(cols, None{}), grouping)
-
 def apply_scoped(tokens: L.Tokens, +scope: E.Scope, rows: T.Rows) -> L.Checked(T.Table):
   do L.Checked<T.Table>:
     ks : List<&2, SortKey> <- keys_scoped(tokens, scope, False{})
     ordered : List<&2, SortRow> <- sorted(rows, ks)
     return T.Table{E.scope_columns(scope), unkey(ordered)}
-
-def apply(tokens: L.Tokens, table: T.Table) -> L.Checked(T.Table):
-  T.Table{+cols, rows} = table
-  apply_scoped(tokens, E.scope_from_cols(cols, None{}), rows)
